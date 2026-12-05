@@ -1211,18 +1211,24 @@ NV_STATUS nvUvmInterfaceDisableAccessCntr(uvmGpuDeviceHandle device,
 EXPORT_SYMBOL(nvUvmInterfaceDisableAccessCntr);
 
 /*
- * Access-bits buffer interface (new in 620.73.04). Stock forwards to
- * rm_gpu_ops_access_bits_buffer_alloc/free/dump (seen: nv_uvm_interface.c).
- * The RM-side implementation is not in this tree and the feature targets
- * newer GPUs than GV100 (inferred), so report NV_ERR_NOT_SUPPORTED. Argument
- * validation order of the closed rm_gpu_ops_* is unverified (inferred).
+ * Access-bits buffer interface (new in 620.73.04). The Rust side tracks one
+ * per-GPU slot and returns NV_ERR_NOT_SUPPORTED for the actual dump until the
+ * hardware ring decoder is wired. Allocation and free must still succeed:
+ * stock 620 UVM treats an allocation failure as fatal for GPU registration.
  */
 NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device,
 					   UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
 {
+	u64 handle = 0;
+	NV_STATUS st;
+
 	if (!device || !pAccessBitsInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	st = nv_rs_uvm_iface_access_bits_buf_alloc(h2u(device), &handle);
+	if (st != NV_OK)
+		return st;
+	pAccessBitsInfo->accessBitsBufferHandle = (NvHandle)handle;
+	return NV_OK;
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
 
@@ -1231,7 +1237,8 @@ NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device,
 {
 	if (!device || !pAccessBitsInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	return nv_rs_uvm_iface_access_bits_buf_free(h2u(device),
+						    pAccessBitsInfo->accessBitsBufferHandle);
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
 
@@ -1241,7 +1248,9 @@ NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device,
 {
 	if (!device || !pAccessBitsInfo || (unsigned int)mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT)
 		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	return nv_rs_uvm_iface_access_bits_buf_dump(h2u(device),
+						    pAccessBitsInfo->accessBitsBufferHandle,
+						    NULL);
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsDump);
 
