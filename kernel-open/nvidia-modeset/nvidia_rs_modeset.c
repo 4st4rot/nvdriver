@@ -1812,50 +1812,61 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	kfree(s);
 }
 
+/* Releases the retained records of a GPU whose teardown confirmed that the firmware stopped.  The
+ * verdict means the handles of that generation are dead, so freeing one of them can only answer
+ * INVALID_OBJECT_HANDLE; a record that keeps such a handle would answer -EBUSY to every reopen,
+ * because local retirement gives a record up only on a confirmed free.
+ *
+ * The caller must hold nv_rs_kms_open_lock, and that is what binds the verdict to these records: a
+ * session is created and closed only under that mutex, and the reclaimer that consumes the verdict
+ * runs inside the open it belongs to, also under it.  With the mutex held no successor session can
+ * start, close, or consume the verdict, so every record this scan sees predates the verdict that is
+ * about to release it.  Reading the verdict without the mutex, as the first version did, let a
+ * second opener retire the old records, consume the verdict itself, open, close and publish a fresh
+ * record while the first opener was paused -- and that fresh record was then released with DMA
+ * buffers its own firmware still owned. */
+static void kms_release_stopped_retained_sessions(u32 gpu_id)
+{
+	if (gpu_id == 0U || !nv_rs_modeset_dma_gpu_stop_confirmed(gpu_id))
+		return;
+
+	for (;;) {
+		struct nv_rs_kms_retained_session *s, *victim = NULL;
+		unsigned long flags;
+
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+			/* A retry on the lockless path may already be freeing this record; it
+			 * holds no open lock, so the scan has to skip it instead of linking
+			 * retiring_link a second time.  The gate that follows answers -EBUSY
+			 * for that attempt and the next one releases the record. */
+			if (s->gpu_id == gpu_id && !s->retiring) {
+				victim = s;
+				break;
+			}
+		}
+		if (victim) {
+			victim->retiring = true;
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_add_tail(&victim->retiring_link,
+				      &nv_rs_kms_retiring_sessions);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!victim)
+			break;
+		pr_info("nvidia_rs_modeset: gpu %u firmware confirmed stopped, releasing retained client 0x%x without an RM free\n",
+			gpu_id, victim->h_client);
+		kms_retained_session_release(victim);
+		wake_up_all(&nv_rs_kms_close_wq);
+	}
+}
+
 static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 {
 	u64 cursor_seq = 0ULL;
 	u64 limit_seq = 0ULL;
 	bool have_limit = false;
-
-	if (filter_gpu && gpu_id != 0U && nv_rs_modeset_dma_gpu_stop_confirmed(gpu_id)) {
-		/* The firmware of this GPU was confirmed stopped, so a free of any client it still
-		 * names can never be confirmed again: the handle died with the server, and a retry
-		 * only comes back INVALID_OBJECT_HANDLE.  A record kept from that session would
-		 * otherwise answer -EBUSY to every reopen, because local retirement gives a record
-		 * up only on a successful free.  The record is older than the verdict by
-		 * construction: records are created by closing a session, a session needs a
-		 * successful open, and an open consumes the verdict in the core module's reclaimer
-		 * before the session that could produce one exists.  The verdict itself is left in
-		 * place, because that reclaimer settles the parked buffers of the same client. */
-		for (;;) {
-			struct nv_rs_kms_retained_session *s, *victim = NULL;
-			unsigned long flags;
-
-			mutex_lock(&nv_rs_kms_lock);
-			list_for_each_entry(s, &nv_rs_retained_session_list, link) {
-				if (s->gpu_id == gpu_id) {
-					victim = s;
-					break;
-				}
-			}
-			if (victim) {
-				victim->retiring = true;
-				spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
-				list_add_tail(&victim->retiring_link,
-					      &nv_rs_kms_retiring_sessions);
-				spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
-			}
-			mutex_unlock(&nv_rs_kms_lock);
-			if (!victim)
-				break;
-			pr_info("nvidia_rs_modeset: gpu %u firmware confirmed stopped, releasing retained client 0x%x without an RM free\n",
-				gpu_id, victim->h_client);
-			kms_retained_session_release(victim);
-			wake_up_all(&nv_rs_kms_close_wq);
-		}
-		return;
-	}
 
 	for (;;) {
 		struct nv_rs_kms_retained_session *s, *target = NULL;
@@ -2047,6 +2058,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		}
 
 		mutex_lock(&nv_rs_kms_open_lock);
+		kms_release_stopped_retained_sessions(gpu_id);
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
