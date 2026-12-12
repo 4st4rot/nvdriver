@@ -1821,14 +1821,19 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
  * session is created and closed only under that mutex, and the reclaimer that consumes the verdict
  * runs inside the open it belongs to, also under it.  With the mutex held no successor session can
  * start, close, or consume the verdict, so every record this scan sees predates the verdict that is
- * about to release it.  Reading the verdict without the mutex, as the first version did, let a
+ * about to release it.
+ *
+ * Returns false when a record of this GPU was left behind because another caller is retiring it.
+ * The caller then has to wait and scan again: a record can hold buffers without holding any sink
+ * mask, so the -EBUSY gate would not see it, the open would go on to spend the verdict in the
+ * reclaimer, and the stopped path would never release that record again.  Reading the verdict without the mutex, as the first version did, let a
  * second opener retire the old records, consume the verdict itself, open, close and publish a fresh
  * record while the first opener was paused -- and that fresh record was then released with DMA
  * buffers its own firmware still owned. */
-static void kms_release_stopped_retained_sessions(u32 gpu_id)
+static bool kms_release_stopped_retained_sessions(u32 gpu_id)
 {
 	if (gpu_id == 0U || !nv_rs_modeset_dma_gpu_stop_confirmed(gpu_id))
-		return;
+		return true;
 
 	for (;;) {
 		struct nv_rs_kms_retained_session *s, *victim = NULL;
@@ -1838,8 +1843,9 @@ static void kms_release_stopped_retained_sessions(u32 gpu_id)
 		list_for_each_entry(s, &nv_rs_retained_session_list, link) {
 			/* A retry on the lockless path may already be freeing this record; it
 			 * holds no open lock, so the scan has to skip it instead of linking
-			 * retiring_link a second time.  The gate that follows answers -EBUSY
-			 * for that attempt and the next one releases the record. */
+			 * retiring_link a second time.  The skip is reported to the caller,
+			 * which waits for that retry and scans again before the verdict can be
+			 * spent. */
 			if (s->gpu_id == gpu_id && !s->retiring) {
 				victim = s;
 				break;
@@ -1853,8 +1859,21 @@ static void kms_release_stopped_retained_sessions(u32 gpu_id)
 			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 		}
 		mutex_unlock(&nv_rs_kms_lock);
-		if (!victim)
-			break;
+		if (!victim) {
+			/* Nothing selectable, but a record of this GPU may still exist under
+			 * another caller's retirement.  Report that instead of claiming the set
+			 * is settled: the caller must not let the reclaimer spend the verdict
+			 * while such a record can come back into the scan. */
+			mutex_lock(&nv_rs_kms_lock);
+			list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+				if (s->gpu_id == gpu_id && s->retiring) {
+					mutex_unlock(&nv_rs_kms_lock);
+					return false;
+				}
+			}
+			mutex_unlock(&nv_rs_kms_lock);
+			return true;
+		}
 		pr_info("nvidia_rs_modeset: gpu %u firmware confirmed stopped, releasing retained client 0x%x without an RM free\n",
 			gpu_id, victim->h_client);
 		kms_retained_session_release(victim);
@@ -2025,6 +2044,7 @@ static bool kms_has_closing_device(u32 gpu_id)
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev, *existing;
+	bool settled;
 	int i, rc;
 
 	if (!out_dev)
@@ -2058,7 +2078,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		}
 
 		mutex_lock(&nv_rs_kms_open_lock);
-		kms_release_stopped_retained_sessions(gpu_id);
+		settled = kms_release_stopped_retained_sessions(gpu_id);
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
@@ -2071,7 +2091,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				return 0;
 			}
 		}
-		if (kms_has_closing_device(gpu_id) || kms_has_retiring_session_locked(gpu_id)) {
+		if (!settled || kms_has_closing_device(gpu_id) ||
+		    kms_has_retiring_session_locked(gpu_id)) {
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&nv_rs_kms_open_lock);
 			wait_event(nv_rs_kms_close_wq,
