@@ -426,6 +426,17 @@ static bool nv_rs_dma_gpu_take_quiesced(u32 gpu_id)
 	return quiesced;
 }
 
+/* A teardown that recorded the firmware stopped is the closest thing to a confirmed client free
+ * that exists once its server is gone: the handle died with the firmware, so a free of it can
+ * never be confirmed again.  Modeset asks this before it treats a record it kept from that session
+ * as still blocking a new open.  The verdict is not consumed here -- the reclaimer settles the
+ * parked buffers of the same client with it. */
+bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id)
+{
+	return nv_rs_dma_gpu_quiesced(gpu_id);
+}
+EXPORT_SYMBOL(nv_rs_modeset_dma_gpu_stop_confirmed);
+
 struct nv_rs_retained_gpu_budget {
 	u32 gpu_id;
 	unsigned int count;
