@@ -7442,12 +7442,18 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
         .map(|e| e.client)
     {
+        // One hook per client, not per attempt: it injects the interrupt that arrives
+        // before this client's routing is touched, and a retry is the same teardown.
+        #[cfg(test)]
+        run_test_close_hook(c, false);
         let mut status = 0u32;
         for _ in 0..CLOSE_FREE_TRIES {
-            #[cfg(test)]
-            run_test_close_hook(c, false);
             status = free_client(gpu_nice, c, owner);
-            if status == 0 {
+            // `free_client` keeps the root mirror exactly when a retry still has something to free:
+            // firmware refusing the free leaves it, a confirmed free and an absent session both drop
+            // it.  Without the mirror a retry can only repeat the host-side cleanup and then report
+            // the same failure, so stop here instead.
+            if status == 0 || find_owned_root_any(c, owner).is_none() {
                 break;
             }
         }
