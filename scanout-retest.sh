@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # scanout-retest.sh - one display gate for the nvidia_rs clean-room driver.
 #
 # What it answers: on this tree, with the driver that is loaded right now, does
@@ -15,14 +16,17 @@
 # page-flip events, not by reading the display engine back, so a pass means
 # "the driver completed the flips". A connector the driver fabricated because
 # no physical output was found is reported as pass-virtual-only: it exercises
-# the KMS path but never reaches a display engine. A commit the driver rejects
-# while still delivering the event, which the shipped driver only logs as a
+# the KMS path but never reaches a display engine. A connector with no EDID and
+# no VIRTUAL type is not provably physical either and is reported as
+# pass-connector-unknown, which exits nonzero. A commit the driver rejects while
+# still delivering the event, which the shipped driver only logs as a
 # rate-limited warning, is invisible here; that is a driver bug, not a gate
 # result, and this script never claims more than it saw.
 #
 # Exit codes:
 #   0  probe and flip stage passed with a complete kernel log window
-#   1  a verdict failed, or the log window could not back a pass
+#   1  a verdict failed, the log window could not back a pass, or the connector
+#      was not provably physical
 #   2  usage or host tooling problem
 #   3  no card owned by the expected driver
 #   4  probe failed (no connected connector with modes)
@@ -43,6 +47,9 @@ HOLD_MS=5000
 PROBE_ONLY=0
 FORCE=0
 WORK=""
+WORK_DISPLAY=""
+WORK_FD=""
+WORK_NORMALIZED=""
 WORK_EXPLICIT=0
 CC=${CC:-cc}
 
@@ -53,11 +60,12 @@ usage: $PROG [options]
   --card PATH          DRM node to test (default: the card owned by --expect-driver)
   --expect-driver NAME driver the card must belong to (default: $EXPECT_DRIVER)
   --connector NAME     connector to drive, e.g. DP-1 (default: first connected one)
-  --frames N           page flips to issue (default: $FRAMES)
+  --frames N           page flips to issue, N > 0 (default: $FRAMES)
   --hold-ms N          keep the test pattern up after the flips (default: $HOLD_MS)
-  --probe-only         read-only connector and display-mask probe, no modeset
+  --probe-only         read-only connector and connector-ID probe, no modeset
   --work DIR           absolute, empty or missing directory for the helpers and
-                       logs; must be private and exec-capable
+                       logs; must be private and exec-capable, no symlink
+                       components, and no group/other-writable ancestor
                        (default: \${XDG_CACHE_HOME:-\$HOME/.cache}/nvdriver/scanout-gate/run.<random>)
   --force              run even when other processes hold the card open
   -h, --help           this text
@@ -90,6 +98,7 @@ while [ $# -gt 0 ]; do
 done
 
 case $FRAMES in ''|*[!0-9]*) die 2 "--frames must be a number" ;; esac
+[ "$FRAMES" -gt 0 ] || die 2 "--frames must be greater than zero"
 case $HOLD_MS in ''|*[!0-9]*) die 2 "--hold-ms must be a number" ;; esac
 
 # --- work directory -------------------------------------------------------
@@ -98,33 +107,69 @@ case $HOLD_MS in ''|*[!0-9]*) die 2 "--hold-ms must be a number" ;; esac
 # symlink in the path we exec through), owned by us, not writable by anybody
 # else, and on a filesystem that allows execution. tmpfs mounted noexec is a
 # real configuration, and a silent failure there looks like a broken build.
+#
+# The final directory is opened once and every later path goes through that
+# descriptor: a parent renamed after validation can no longer redirect a root
+# write or a helper execution to another inode.
+check_work_path() {
+  local dir=$1 prefix= comp rest owner mode
+
+  case $dir in
+    /*) ;;
+    *) die 2 "--work must be an absolute path: $dir" ;;
+  esac
+  rest=${dir#/}
+  while [ -n "$rest" ]; do
+    comp=${rest%%/*}
+    # The last component has no slash left; clear it so a final "." cannot
+    # repeat this loop forever (--work /tmp/gate/.).
+    case $rest in
+      */*) rest=${rest#*/} ;;
+      *) rest= ;;
+    esac
+    case $comp in
+      ''|.) continue ;;
+      ..) die 2 "--work must not contain .. components: $dir" ;;
+    esac
+    prefix=$prefix/$comp
+    [ -L "$prefix" ] && die 2 "--work path contains a symlink: $prefix"
+    [ -e "$prefix" ] || {
+      # Only the final component may be missing: creating a deeper path would
+      # silently drop the rest and put the verdict in the wrong directory.
+      [ -z "$rest" ] || die 2 "--work parent does not exist: $prefix"
+      WORK_NORMALIZED=$prefix
+      return 0
+    }
+    # A directory owned by another unprivileged user can be swapped after this
+    # check, so only the caller or root may own an ancestor.
+    owner=$(stat -c %u -- "$prefix") || die 2 "cannot stat $prefix"
+    if [ "$owner" != "$(id -u)" ] && [ "$owner" != 0 ]; then
+      die 2 "--work ancestor $prefix is owned by uid $owner, not by $(id -u) or root"
+    fi
+    mode=$(stat -c %a -- "$prefix") || die 2 "cannot stat $prefix"
+    # Sticky world-writable directories such as /tmp are allowed: the sticky
+    # bit stops other users from renaming entries they do not own. A plain
+    # group/other writable ancestor is not.
+    if (( (0$mode & 022) != 0 && (0$mode & 01000) == 0 )); then
+      die 2 "--work ancestor $prefix is writable by group or others (mode $mode)"
+    fi
+  done
+  WORK_NORMALIZED=${prefix:-/}
+}
+
 prepare_work_dir() {
-  local dir=$1 owner mode comp prefix rest base
+  local dir=$1 owner mode base
 
   if [ "$WORK_EXPLICIT" -eq 1 ]; then
-    # An explicit path is caller input, so resolve it without trusting any
-    # symlink component. The owner/mode check below runs on the canonical
-    # directory, and a symlink to a root-owned 0755 directory such as /etc
-    # would pass it while sending verdict.txt and build.log somewhere else.
-    case $dir in
-      /*) ;;
-      *) die 2 "--work must be an absolute path: $dir" ;;
-    esac
-    prefix=
-    rest=${dir#/}
-    while [ -n "$rest" ]; do
-      comp=${rest%%/*}
-      rest=${rest#*/}
-      case $comp in
-        ''|.) continue ;;
-        ..) die 2 "--work must not contain .. components: $dir" ;;
-      esac
-      prefix=$prefix/$comp
-      [ -L "$prefix" ] && die 2 "--work path contains a symlink: $prefix"
-      [ -e "$prefix" ] || break
-    done
+    check_work_path "$dir"
+    dir=$WORK_NORMALIZED
     if [ -e "$dir" ]; then
       [ -d "$dir" ] || die 2 "--work is not a directory: $dir"
+      # Owner first: chmod before this check would let a root run change
+      # another user's directory even when it then refuses to use it.
+      owner=$(stat -c %u -- "$dir") || die 2 "cannot stat $dir"
+      [ "$owner" = "$(id -u)" ] ||
+        die 2 "$dir is owned by uid $owner, not by $(id -u); refusing to use it"
       [ -z "$(ls -A -- "$dir")" ] || die 2 "--work must be empty: $dir"
       chmod 700 -- "$dir" || die 2 "cannot make $dir private"
     else
@@ -149,6 +194,9 @@ prepare_work_dir() {
   chmod +x -- "$WORK/.exec-probe" || die 2 "cannot chmod in $WORK"
   "$WORK/.exec-probe" 2>/dev/null || die 2 "$WORK cannot execute files (noexec mount?)"
   rm -f -- "$WORK/.exec-probe"
+  WORK_DISPLAY=$WORK
+  exec {WORK_FD}<"$WORK" || die 2 "cannot pin work directory: $WORK"
+  WORK=/proc/self/fd/$WORK_FD
   VERDICT_FILE=$WORK/verdict.txt
   : >"$VERDICT_FILE" || die 2 "cannot write $VERDICT_FILE"
 }
@@ -173,21 +221,29 @@ driver_of() {
 }
 
 resolve_card() {
-  local node driver
+  local node canonical driver
 
+  # helpers open $CARD, while driver_of() reads /sys/class/drm/<basename>.
+  # Canonicalise first: an alias card0 -> card1 would otherwise be checked as
+  # card0 and opened as card1, and holders would be matched against the alias.
   if [ -n "$CARD" ]; then
     [ -e "$CARD" ] || die 3 "no such DRM node: $CARD"
-    driver=$(driver_of "$CARD") || die 3 "$CARD is not bound to any driver"
+    canonical=$(readlink -f -- "$CARD") || die 3 "cannot resolve $CARD"
+    [ -e "$canonical" ] || die 3 "no such DRM node: $CARD"
+    driver=$(driver_of "$canonical") || die 3 "$canonical is not bound to any driver"
     [ "$driver" = "$EXPECT_DRIVER" ] ||
-      die 3 "$CARD is owned by $driver, not by $EXPECT_DRIVER"
+      die 3 "$canonical is owned by $driver, not by $EXPECT_DRIVER"
+    CARD=$canonical
     CARD_DRIVER=$driver
     return 0
   fi
   for node in /dev/dri/card[0-9]*; do
     [ -e "$node" ] || continue
-    driver=$(driver_of "$node") || continue
+    canonical=$(readlink -f -- "$node") || continue
+    [ -e "$canonical" ] || continue
+    driver=$(driver_of "$canonical") || continue
     if [ "$driver" = "$EXPECT_DRIVER" ]; then
-      CARD=$node
+      CARD=$canonical
       CARD_DRIVER=$driver
       return 0
     fi
@@ -220,7 +276,7 @@ if [ "$CLIENT_COUNT" -gt 0 ] && [ "$FORCE" -eq 0 ]; then
 fi
 
 say "CARD $CARD driver=$CARD_DRIVER clients=$CLIENT_COUNT"
-say "WORK $WORK"
+say "WORK $WORK_DISPLAY"
 [ "$CLIENT_COUNT" -gt 0 ] && say "CLIENTS forced=1 pids=$(printf '%s ' $CLIENTS)"
 
 # --- build helpers --------------------------------------------------------
@@ -269,16 +325,16 @@ log_window() {
     LOG_STATE=incomplete
     return 0
   fi
-  # The anchor is the last line of the initial read, so its LAST occurrence in
-  # the second read is the boundary: identical kernel lines repeat.
-  awk -v anchor="$LOG_ANCHOR" '
-    { lines[NR] = $0 }
-    $0 == anchor { last = NR }
-    END { for (i = last + 1; i <= NR; i++) print lines[i] }
-  ' "$WORK/dmesg.after" >"$WORK/dmesg.window" || {
+  # The anchor is the last line of the initial read. tools/dmesg-window.awk
+  # takes its FIRST occurrence: a later duplicate must not move the boundary
+  # forward past an error, and a missing boundary must not widen the window to
+  # the whole log. It reads the anchor through ENVIRON because awk -v decodes
+  # backslash escapes in a kernel line.
+  if ! LOG_ANCHOR="$LOG_ANCHOR" awk -f "$TOOLS_DIR/dmesg-window.awk" \
+    "$WORK/dmesg.after" >"$WORK/dmesg.window"; then
     LOG_STATE=incomplete
     return 0
-  }
+  fi
   LOG_STATE=complete
   LOG_ERRORS=$(grep -cE 'nvidia_rs[a-z_]*: .*(\*ERROR\*|[Rr]eject|[Ff]ail|[Tt]imeout)' \
     "$WORK/dmesg.window" 2>/dev/null)
@@ -299,17 +355,41 @@ if [ "${CONNECTED:-0}" -eq 0 ]; then
   exit 4
 fi
 PROBE_LINE=$(grep -m 1 -E '^CONNECTOR [^ ]+ connected modes=[1-9]' "$WORK/probe.log")
+PROBE_CLASS=unknown
+case $PROBE_LINE in
+  *' class=physical') PROBE_CLASS=physical ;;
+  *' class=virtual') PROBE_CLASS=virtual ;;
+esac
 say "PROBE ${PROBE_LINE#CONNECTOR }"
+say "PROBE_CLASS $PROBE_CLASS"
 
-# The display mask comes from the driver's own NV0073 ioctl, so it is only
-# meaningful while nvidia_rs owns the card: another driver's ioctl space
-# would answer with whatever lives at that number.
+# Every CONNECTOR line from --list is one enumerated connector. Counting the
+# classes here costs nothing and does not depend on the optional ID probe.
+ENUM_TOTAL=$(grep -c '^CONNECTOR ' "$WORK/probe.log" || true)
+ENUM_VIRTUAL=$(grep -cE '^CONNECTOR .* class=virtual$' "$WORK/probe.log" || true)
+: "${ENUM_TOTAL:=0}"
+: "${ENUM_VIRTUAL:=0}"
+
+# The connector-ID mask comes from the driver's own ioctl, so it is meaningful
+# only while nvidia_rs owns the card: another driver's ioctl space would answer
+# with whatever lives at that number. It enumerates connector IDs, including
+# synthetic fallback IDs, and is not a raw hardware NV0073 mask.
 if [ "$CARD_DRIVER" != nvidia_rs ]; then
-  say "DISPLAY_MASK not-applicable driver=$CARD_DRIVER"
+  say "CONNECTOR_IDS not-applicable driver=$CARD_DRIVER"
 elif "$PROBE" --card "$CARD" >"$WORK/display.log" 2>&1; then
-  say "DISPLAY_MASK $(grep -m 1 '^SUPPORTED_MASK=' "$WORK/display.log" || echo 'unparsed')"
+  ENUM_MASK=$(grep -m 1 '^CONNECTOR_ID_MASK=' "$WORK/display.log" || true)
+  ENUM_COUNT=$(grep -m 1 '^CONNECTOR_ID_COUNT=' "$WORK/display.log" || true)
+  say "CONNECTOR_IDS ${ENUM_MASK:-mask=unparsed} ${ENUM_COUNT:-count=unparsed}"
 else
-  say "DISPLAY_MASK unavailable"
+  say "CONNECTOR_IDS unavailable"
+fi
+# A fallback connector is typed as DP on this driver, so its class comes from
+# the selected EDID evidence. If every enumerated ID is virtual, the selected
+# one was fabricated too; a mixture is not provably physical either.
+if [ "$ENUM_TOTAL" -gt 0 ] && [ "$ENUM_VIRTUAL" -eq "$ENUM_TOTAL" ]; then
+  PROBE_CLASS=virtual
+elif [ "$ENUM_VIRTUAL" -gt 0 ]; then
+  PROBE_CLASS=unknown
 fi
 
 if [ "$PROBE_ONLY" -eq 1 ]; then
@@ -325,22 +405,28 @@ fi
 # the pattern on the CRTC, the child is the only thing that can take it down,
 # and a hold of a few seconds is long enough to be interrupted.
 CHILD=""
+INTERRUPTED=0
 forward_signal() {
+  INTERRUPTED=1
   if [ -n "$CHILD" ]; then
     kill -TERM "$CHILD" 2>/dev/null
+    # Wait here so the helper's own teardown finishes before the common path
+    # prints TEARDOWN/VERDICT. The outer wait may then return 127; the forced
+    # STAGE_RC=7 below is the status that matters.
     wait "$CHILD" 2>/dev/null
+    CHILD=""
   fi
-  note "interrupted; the helper was asked to remove the test pattern"
-  exit 143
+  note "interrupt received; the helper was asked to remove the test pattern"
 }
 trap forward_signal INT TERM HUP
 
 run_helper() {
-  local rc
+  local rc pid
 
   "$@" >"$WORK/stage1.log" 2>&1 &
-  CHILD=$!
-  wait "$CHILD"
+  pid=$!
+  CHILD=$pid
+  wait "$pid"
   rc=$?
   CHILD=""
   return "$rc"
@@ -349,8 +435,16 @@ run_helper() {
 STAGE_RC=0
 CONNECTOR_ARGS=()
 [ -n "$CONNECTOR" ] && CONNECTOR_ARGS=(--connector "$CONNECTOR")
-run_helper "$HELPER" --card "$CARD" ${CONNECTOR_ARGS[@]+"${CONNECTOR_ARGS[@]}"} \
-  --frames "$FRAMES" --hold-ms "$HOLD_MS" || STAGE_RC=$?
+if [ "$INTERRUPTED" -eq 0 ]; then
+  run_helper "$HELPER" --card "$CARD" ${CONNECTOR_ARGS[@]+"${CONNECTOR_ARGS[@]}"} \
+    --frames "$FRAMES" --hold-ms "$HOLD_MS" || STAGE_RC=$?
+fi
+# The handler no longer exits, so the common path below still prints TEARDOWN
+# and VERDICT. Force the interrupted code even if the child died before it
+# could report one.
+if [ "$INTERRUPTED" -eq 1 ]; then
+  STAGE_RC=7
+fi
 trap - INT TERM HUP
 
 log_window
@@ -360,11 +454,11 @@ STAGE1_REASON="rc=$STAGE_RC"
 case $STAGE_RC in
   0)
     if grep -q '^RESULT pass ' "$WORK/stage1.log"; then
-      if grep -q 'virtual=1' "$WORK/stage1.log"; then
-        STAGE1=pass-virtual-only
-      else
-        STAGE1=pass
-      fi
+      case $PROBE_CLASS in
+        physical) STAGE1=pass ;;
+        virtual) STAGE1=pass-virtual-only ;;
+        *) STAGE1=pass-connector-unknown ;;
+      esac
       STAGE1_REASON=$(grep -m 1 '^RESULT pass ' "$WORK/stage1.log")
       STAGE1_REASON=${STAGE1_REASON#RESULT pass }
     else
@@ -386,8 +480,17 @@ say "LOG $LOG_STATE errors=$LOG_ERRORS"
 #
 # A pass needs a complete log window with no driver errors in it, because the
 # helper cannot see a commit the driver rejected and quietly logged.
+NON_PHYSICAL=0
 case $STAGE1 in
-  pass|pass-virtual-only) ;;
+  pass) ;;
+  pass-virtual-only)
+    # KMS accepts flips, but the connector is not a physical output: keep the
+    # historical zero exit for the headless path, under its own verdict name.
+    ;;
+  pass-connector-unknown)
+    # No EDID and no VIRTUAL type: not scanout evidence, so the named verdict
+    # is also a nonzero exit.
+    NON_PHYSICAL=1 ;;
   interrupted)
     say "VERDICT interrupted"
     exit 130 ;;
@@ -402,3 +505,4 @@ if [ "$LOG_ERRORS" -gt 0 ]; then
   exit 1
 fi
 say "VERDICT $STAGE1"
+[ "$NON_PHYSICAL" -eq 0 ] || exit 1

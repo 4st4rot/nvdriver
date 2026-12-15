@@ -1,12 +1,11 @@
-#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Offline tests for the scanout gate work-directory hardening."""
 from __future__ import annotations
 
-import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scanout-retest.sh"
@@ -15,7 +14,8 @@ SCRIPT = REPO / "scanout-retest.sh"
 class TestWorkDir(unittest.TestCase):
     def run_gate(self, *args: str) -> subprocess.CompletedProcess[str]:
         command = ["bash", str(SCRIPT), "--card", "/nonexistent/drm", "--probe-only", *args]
-        return subprocess.run(command, capture_output=True, text=True)
+        return subprocess.run(command, capture_output=True, text=True, timeout=20,
+                              check=False)
 
     def test_rejects_symlinked_work_dir(self):
         with tempfile.TemporaryDirectory() as td:
@@ -42,6 +42,43 @@ class TestWorkDir(unittest.TestCase):
         proc = self.run_gate("--work", "relative-work")
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("must be an absolute path", proc.stderr)
+
+    def test_trailing_dot_component_terminates(self):
+        # --work /tmp/gate/. used to loop forever because "." was skipped
+        # without consuming the final component.
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            work.mkdir(mode=0o700)
+            proc = self.run_gate("--work", f"{work}/.")
+            # Reaching the card check (3) is the happy path; a blown-up
+            # noexec /tmp stops at the exec probe (2) instead. Both prove the
+            # existing directory's final "." was consumed and the loop ended.
+            self.assertIn(proc.returncode, (2, 3), proc.stderr)
+            self.assertTrue(work.is_dir())
+
+    def test_rejects_zero_frames(self):
+        proc = self.run_gate("--frames", "0")
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("greater than zero", proc.stderr)
+
+    def test_rejects_missing_intermediate_parent(self):
+        # Only the final component may be created. Accepting a deeper missing
+        # path used to truncate it and write verdict.txt into the parent.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc = self.run_gate("--work", str(root / "missing" / "child"))
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("parent does not exist", proc.stderr)
+            self.assertFalse((root / "missing").exists())
+
+    def test_rejects_group_writable_ancestor(self):
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td) / "open"
+            parent.mkdir()
+            parent.chmod(0o777)
+            proc = self.run_gate("--work", str(parent / "work"))
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("writable by group or others", proc.stderr)
 
 
 if __name__ == "__main__":

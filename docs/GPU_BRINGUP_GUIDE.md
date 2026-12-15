@@ -352,6 +352,10 @@ rmmod nvidia_rs
 
 ### Stage 3c — Scanout gate (`scanout-retest.sh`)
 
+Stage 3b ends by unbinding the PCI device and unloading `nvidia_rs`. Stage 3c
+expects the stack loaded and bound again: load it as described in
+[docs/INSTALL.md](INSTALL.md), and keep the display manager stopped for the run.
+
 Stages 3a/3b prove that RM, the engines and the device nodes come up. They say
 nothing about KMS: `validate_all.sh` and the oracles cover RM/UVM controls, not
 whether an atomic commit reaches the display engine. `scanout-retest.sh` is that
@@ -362,24 +366,32 @@ rows in [README.md](../README.md):
 # Stop whatever owns the display first (display manager, compositor service).
 sudo ./scanout-retest.sh                  # picks the card owned by nvidia_rs_drm
 sudo ./scanout-retest.sh --connector DP-1 --frames 240 --hold-ms 10000
-sudo ./scanout-retest.sh --probe-only     # read-only: connectors + NV0073 mask
+sudo ./scanout-retest.sh --probe-only     # read-only: connectors + connector-ID set
 ```
 
 It builds `tools/kms-scanout.c` and `tools/nv_conn_probe.c` into an exec-capable
-work directory (default `~/.cache/nvdriver/scanout-gate/run.<random>`; an explicit
-`--work` must be an absolute, empty or missing directory and is refused if any
-component of its path is a symlink), refuses to run while another process holds
-the card open,
-takes over scanout for the flip stage, removes the test pattern again, and reads
-back a `dmesg` window anchored at the last line of its initial read. Verdict lines
-go to stdout and to `<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
+work directory (default `~/.cache/nvdriver/scanout-gate/run.<random>`). An
+explicit `--work` must be an absolute, empty or missing directory with no
+symlink component; its ancestors must be owned by the caller or root and must
+not be group/other-writable unless sticky. It refuses to run while another process
+holds the card open, takes over scanout for the flip stage, removes the test
+pattern again, and reads back a `dmesg` window. The window starts at the first
+occurrence of the last line of its initial read; a missing boundary is treated
+as `incomplete`, never as a complete window. Verdict lines go to stdout and to
+`<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
+
+The helper classifies a connector `physical` only when it exposes a non-empty EDID
+blob, and `virtual` when its DRM type is `VIRTUAL`. Everything else is `unknown`:
+the headless fallback is typed as DisplayPort, so type alone cannot tell it apart
+from a real output.
 
 Read the verdict narrowly:
 
 | Verdict | Meaning |
 | --- | --- |
-| `pass` | atomic modeset, `--frames` page flips confirmed by the driver's own page-flip events, pattern removed, log window complete and free of `nvidia_rs` errors |
-| `pass-virtual-only` | same, but the connector is one the driver fabricated (`Virtual-*`) because it found no physical output — the KMS path works, no display engine was exercised |
+| `pass` | atomic modeset, `--frames` (must be > 0) page flips confirmed by the driver's own page-flip events, pattern removed, log window complete and free of `nvidia_rs` errors |
+| `pass-virtual-only` | same, but every enumerated connector is classed virtual: the driver fabricated it because it found no physical output, so the KMS path works but no display engine was exercised |
+| `pass-connector-unknown` | same, but the connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
 | `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
 | `fail*` | a stage failed; `<work>/stage1.log` and the log window name the reason |
 
@@ -387,7 +399,9 @@ A pass is not a claim about pixels. A commit the driver rejects while still
 delivering the flip event is only logged as a rate-limited warning
 (`kernel-open/nvidia-drm/nvidia_rs_drm.c`), so the helper cannot see it; that gap
 belongs to the driver, not to this gate, and a report should say "flips
-completed", not "scanout verified".
+completed", not "scanout verified". The helper prints `TEARDOWN accepted`, not
+`ok`: a successful disable ioctl means the kernel accepted the request, not that
+the driver proved the head was handed off.
 
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).

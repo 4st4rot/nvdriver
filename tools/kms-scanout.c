@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* kms-scanout - minimal libdrm atomic modeset + page-flip harness.
  *
  * Stage 1 of the nvidia_rs scanout test: proves that the DRM device really
@@ -9,9 +10,15 @@
  *   2  no usable connector or mode
  *   3  atomic commit rejected
  *   4  page-flip event timed out
- *   5  setup error (card, dumb buffer, framebuffer, plane lookup)
+ *   5  setup error (card, dumb buffer, framebuffer, plane lookup, bad options)
  *   6  the test pattern could not be taken off the CRTC again
  *   7  interrupted by a signal after the pattern reached the CRTC
+ *
+ * A connector is classified physical only when it has a non-empty EDID, and
+ * virtual when its DRM type is VIRTUAL. Anything else is unknown: the driver's
+ * headless fallback is typed as DP, so type alone cannot separate it from a
+ * real output. "TEARDOWN accepted" means the kernel accepted the disable
+ * request, not that the driver proved the head was handed off.
  */
 #define _GNU_SOURCE
 
@@ -82,12 +89,61 @@ static const char *connector_type_name(const drmModeConnector *conn)
     return type ? type : "Unknown";
 }
 
-/* A virtual connector is one the driver fabricated because it found no
- * physical output. Flipping to it exercises the KMS path but never reaches a
- * display engine, so a run on one must not be reported as scanout evidence. */
-static int connector_is_virtual(const drmModeConnector *conn)
+enum connector_class {
+    CONNECTOR_CLASS_UNKNOWN = 0,
+    CONNECTOR_CLASS_PHYSICAL,
+    CONNECTOR_CLASS_VIRTUAL,
+};
+
+static uint32_t prop_value(int fd, uint32_t obj, uint32_t obj_type,
+                           const char *name, int *found);
+
+/* EDID is the only userspace evidence that separates a real output from the
+ * driver's headless fallback, which is typed as DP. Return 1 for a non-empty
+ * EDID blob, 0 for no EDID, and -1 when the blob exists but cannot be read. */
+static int connector_has_edid(int fd, uint32_t connector_id)
 {
-    return conn->connector_type == DRM_MODE_CONNECTOR_VIRTUAL;
+    drmModePropertyBlobPtr blob;
+    uint32_t blob_id;
+    int found = 0;
+    int has_edid = 0;
+
+    blob_id = prop_value(fd, connector_id, DRM_MODE_OBJECT_CONNECTOR,
+                         "EDID", &found);
+    if (!found)
+        return 0;
+    blob = drmModeGetPropertyBlob(fd, blob_id);
+    if (!blob)
+        return -1;
+    if (blob->length > 0)
+        has_edid = 1;
+    drmModeFreePropertyBlob(blob);
+    return has_edid;
+}
+
+/* Flipping to a fabricated connector exercises the KMS path but never reaches
+ * a display engine, so it must not be reported as scanout evidence. A
+ * connector without EDID and without the VIRTUAL type is not provably
+ * physical either: report it as unknown instead of guessing. */
+static int connector_class(int fd, const drmModeConnector *conn)
+{
+    int has_edid;
+
+    if (conn->connector_type == DRM_MODE_CONNECTOR_VIRTUAL)
+        return CONNECTOR_CLASS_VIRTUAL;
+    has_edid = connector_has_edid(fd, conn->connector_id);
+    if (has_edid < 0)
+        return CONNECTOR_CLASS_UNKNOWN;
+    return has_edid ? CONNECTOR_CLASS_PHYSICAL : CONNECTOR_CLASS_UNKNOWN;
+}
+
+static const char *connector_class_name(int cls)
+{
+    switch (cls) {
+    case CONNECTOR_CLASS_PHYSICAL: return "physical";
+    case CONNECTOR_CLASS_VIRTUAL: return "virtual";
+    default: return "unknown";
+    }
 }
 
 static const char *connector_name(char *buf, size_t len,
@@ -344,7 +400,7 @@ int main(int argc, char **argv)
     uint32_t blob_id = 0, w, h;
     int fd = -1, crtc_index, rc = 0, ok = 0;
     int did_modeset = 0;
-    int virtual_conn;
+    int conn_class;
     int frame;
     char name[64];
     struct timespec t0, t1;
@@ -356,7 +412,7 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--connector") && i + 1 < argc) {
             opt.connector = argv[++i];
         } else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
-            if (str_to_int(argv[++i], &opt.frames))
+            if (str_to_int(argv[++i], &opt.frames) || opt.frames <= 0)
                 return fail(5, "bad-frames");
         } else if (!strcmp(argv[i], "--hold-ms") && i + 1 < argc) {
             if (str_to_int(argv[++i], &opt.hold_ms))
@@ -396,9 +452,10 @@ int main(int argc, char **argv)
             if (!c)
                 continue;
             connector_name(name, sizeof(name), c);
-            printf("CONNECTOR %s %s modes=%d type=%s virtual=%d\n", name,
+            printf("CONNECTOR %s %s modes=%d type=%s class=%s\n", name,
                    connection_name(c->connection), c->count_modes,
-                   connector_type_name(c), connector_is_virtual(c));
+                   connector_type_name(c), connector_class_name(
+                       connector_class(fd, c)));
             for (int m = 0; m < c->count_modes; m++)
                 printf("MODE %ux%u@%u connector=%s %s\n", c->modes[m].hdisplay,
                        c->modes[m].vdisplay, c->modes[m].vrefresh, name,
@@ -471,10 +528,10 @@ int main(int argc, char **argv)
     }
     w = mode.hdisplay;
     h = mode.vdisplay;
-    virtual_conn = connector_is_virtual(conn);
-    printf("CONNECTOR %s %s modes=%d type=%s virtual=%d\n", name,
+    conn_class = connector_class(fd, conn);
+    printf("CONNECTOR %s %s modes=%d type=%s class=%s\n", name,
            connection_name(conn->connection), conn->count_modes,
-           connector_type_name(conn), virtual_conn);
+           connector_type_name(conn), connector_class_name(conn_class));
     printf("MODE %ux%u@%u connector=%s %s\n", mode.hdisplay, mode.vdisplay,
            mode.vrefresh, name, mode_name(&mode));
 
@@ -632,9 +689,10 @@ int main(int argc, char **argv)
         if (stop_requested) {
             rc = fail(7, "interrupted after %d flips", ok);
         } else {
-            printf("RESULT pass flips=%d/%d fps=%.1f connector=%s %ux%u@%u virtual=%d\n",
+            printf("RESULT pass flips=%d/%d fps=%.1f connector=%s %ux%u@%u class=%s\n",
                    ok, opt.frames, secs > 0.0 ? (double)ok / secs : 0.0, name,
-                   mode.hdisplay, mode.vdisplay, mode.vrefresh, virtual_conn);
+                   mode.hdisplay, mode.vdisplay, mode.vrefresh,
+                   connector_class_name(conn_class));
         }
     }
 
@@ -677,7 +735,11 @@ out:
             if (rc == 0)
                 rc = 6;
         } else {
-            printf("TEARDOWN ok connector=%s\n", name);
+            /* The ioctl succeeded, which means the kernel accepted the request.
+             * It is not proof that the driver handed the head off: the void
+             * atomic_disable callback can exhaust its retries and only emit a
+             * rate-limited warning, which may be suppressed. Say "accepted". */
+            printf("TEARDOWN accepted connector=%s\n", name);
         }
         drmModeAtomicFree(req);
     }

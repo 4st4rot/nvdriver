@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
 /*
- * nv_conn_probe.c - dump the raw NV0073 display mask through nvidia_rs DRM ioctls.
+ * nv_conn_probe.c - enumerate the driver's connector IDs through nvidia_rs DRM ioctls.
  *
  * nvidia_rs_drm exposes DRM_IOCTL_NVIDIA_GET_CONNECTOR_ID_FOR_DPY_ID, which maps
- * a NV0073 display-id bit back to the DRM connector the driver created for it.
- * kms_query_connectors() builds exactly one connector per set bit of the
- * display_mask returned by NV0073_CMD_SYSTEM_GET_SUPPORTED, and it does not
- * filter or shrink the mask (NV_RS_KMS_MAX_CONNECTORS is 16, well above the
- * eight bits this board reports).  Probing every bit therefore reconstructs the
- * raw mask from userspace without touching the kernel or rebuilding a module.
+ * a display-id bit back to the DRM connector the driver created for it. Probing
+ * every bit reconstructs the set of connector IDs the driver exposes, including
+ * the synthetic IDs it creates for the headless fallback. It is not a raw
+ * NV0073 hardware display mask: that mask is only the input to connector
+ * creation, and the driver may add fallback connectors when it finds none.
  *
  * The ioctl handler walks the connector list directly, so it needs neither
  * DRM master nor a lease: it is safe to run as root after the display server has
@@ -19,9 +18,9 @@
  *
  * Output is line oriented so it can be tee'd into a report:
  *   BIT <n> dpyId=0x........ connectorId=<id> name=DP-<n> status=connected
- *   SUPPORTED_MASK=0x........
- *   SUPPORTED_BITS=0,1,...
- *   POPCOUNT=<n>
+ *   CONNECTOR_ID_MASK=0x........
+ *   CONNECTOR_ID_BITS=0,1,...
+ *   CONNECTOR_ID_COUNT=<n>
  */
 
 #include <drm/drm.h>
@@ -90,34 +89,18 @@ static const char *conn_status_name(__u32 status)
 }
 
 /* Fill connector name + live status for a DRM connector id. Best effort: a
- * failure here must not stop the mask dump. */
+ * failure here must not stop the connector-ID dump. The first GETCONNECTOR
+ * fills type and connection; a second one is not needed, and allocating a
+ * modes array just to satisfy count_modes would only add a failure path. */
 static int connector_info(int fd, __u32 id, char *name, size_t name_len,
 			  const char **status)
 {
 	struct drm_mode_get_connector c = { 0 };
 	const char *tname;
-	int ret = -1;
 
 	c.connector_id = id;
 	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0)
 		return -1;
-
-	if (c.count_encoders) {
-		c.encoders_ptr = (uint64_t)(uintptr_t)calloc(c.count_encoders,
-							    sizeof(__u32));
-		if (!c.encoders_ptr)
-			goto out;
-	}
-	if (c.count_props) {
-		c.props_ptr = (uint64_t)(uintptr_t)calloc(c.count_props,
-							  sizeof(__u32));
-		c.prop_values_ptr = (uint64_t)(uintptr_t)calloc(c.count_props,
-								sizeof(__u64));
-		if (!c.props_ptr || !c.prop_values_ptr)
-			goto out;
-	}
-	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0)
-		goto out;
 
 	tname = conn_type_name(c.connector_type);
 	if (tname)
@@ -126,12 +109,7 @@ static int connector_info(int fd, __u32 id, char *name, size_t name_len,
 		snprintf(name, name_len, "type-%u-%u", c.connector_type,
 			 c.connector_type_id);
 	*status = conn_status_name(c.connection);
-	ret = 0;
-out:
-	free((void *)(uintptr_t)c.encoders_ptr);
-	free((void *)(uintptr_t)c.props_ptr);
-	free((void *)(uintptr_t)c.prop_values_ptr);
-	return ret;
+	return 0;
 }
 
 int main(int argc, char **argv)
@@ -178,6 +156,8 @@ int main(int argc, char **argv)
 			continue;
 		}
 		first_errno = -1; /* at least one bit answered: ioctl is live */
+		/* This is the driver's enumerated connector-ID set, not the raw
+		 * NV0073 display mask: the driver adds synthetic fallback IDs. */
 		mask |= dpy_id;
 		(void)connector_info(fd, p.connectorId, name, sizeof(name),
 				     &status);
@@ -209,8 +189,8 @@ int main(int argc, char **argv)
 	}
 
 	close(fd);
-	printf("SUPPORTED_MASK=0x%08x\n", mask);
-	printf("SUPPORTED_BITS=%s\n", bits);
-	printf("POPCOUNT=%u\n", (unsigned int)__builtin_popcount(mask));
+	printf("CONNECTOR_ID_MASK=0x%08x\n", mask);
+	printf("CONNECTOR_ID_BITS=%s\n", bits);
+	printf("CONNECTOR_ID_COUNT=%u\n", (unsigned int)__builtin_popcount(mask));
 	return 0;
 }
