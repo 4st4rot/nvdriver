@@ -13,7 +13,7 @@
  * DRM master nor a lease: it is safe to run as root after the display server has
  * been stopped and nvidia_rs_drm owns the card.
  *
- * Build:  gcc -O2 -Wall -Wextra -o nv_conn_probe nv_conn_probe.c
+ * Build:  gcc -O2 -Wall -Wextra $(pkg-config --cflags libdrm) -o nv_conn_probe nv_conn_probe.c
  * Run:    nv_conn_probe [--card /dev/dri/cardN]
  *
  * Output is line oriented so it can be tee'd into a report:
@@ -23,8 +23,8 @@
  *   CONNECTOR_ID_COUNT=<n>
  */
 
-#include <drm/drm.h>
-#include <drm/drm_mode.h>
+#include <drm.h>
+#include <drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>

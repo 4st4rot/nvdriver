@@ -331,8 +331,8 @@ static int create_dumb(int fd, uint32_t w, uint32_t h, struct dumb_fb *out)
 
 static volatile sig_atomic_t flip_done;
 
-/* SIGINT/SIGTERM must not kill the process while the test pattern owns the
- * CRTC: the teardown below only runs on the way out through `out:`. The
+/* SIGINT/SIGTERM/SIGHUP must not kill the process while the test pattern owns
+ * the CRTC: the teardown below only runs on the way out through `out:`. The
  * handler therefore only raises a flag that the flip and hold loops poll. */
 static volatile sig_atomic_t stop_requested;
 
@@ -434,6 +434,7 @@ int main(int argc, char **argv)
      * unwind through the teardown instead of dropping the pattern on the CRTC. */
     signal(SIGINT, stop_handler);
     signal(SIGTERM, stop_handler);
+    signal(SIGHUP, stop_handler);
 
     fd = open(opt.card, O_RDWR | O_CLOEXEC);
     if (fd < 0)

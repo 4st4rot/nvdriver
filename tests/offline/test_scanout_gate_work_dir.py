@@ -2,6 +2,7 @@
 """Offline tests for the scanout gate work-directory hardening."""
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -77,6 +78,32 @@ class TestWorkDir(unittest.TestCase):
             parent.mkdir()
             parent.chmod(0o777)
             proc = self.run_gate("--work", str(parent / "work"))
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("writable by group or others", proc.stderr)
+
+    def test_rejects_sticky_writable_work_leaf(self):
+        # Sticky stops other users from removing entries, not from creating new
+        # fixed-name entries in the window before chmod 700. The leaf itself must
+        # already be private, even when it is owned by the caller.
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            work.mkdir()
+            work.chmod(0o1777)
+            proc = self.run_gate("--work", str(work))
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("writable by group or others", proc.stderr)
+
+    def test_rejects_group_writable_default_cache_base(self):
+        # The default cache base is not passed through --work, so it has to go
+        # through the same ancestor validation instead of a bare mkdir -p.
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td) / "cache"
+            parent.mkdir()
+            parent.chmod(0o777)
+            env = dict(os.environ, XDG_CACHE_HOME=str(parent))
+            command = ["bash", str(SCRIPT), "--card", "/nonexistent/drm", "--probe-only"]
+            proc = subprocess.run(command, capture_output=True, text=True,
+                                  timeout=20, check=False, env=env)
             self.assertEqual(proc.returncode, 2, proc.stderr)
             self.assertIn("writable by group or others", proc.stderr)
 

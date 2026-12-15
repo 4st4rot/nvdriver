@@ -112,7 +112,7 @@ case $HOLD_MS in ''|*[!0-9]*) die 2 "--hold-ms must be a number" ;; esac
 # descriptor: a parent renamed after validation can no longer redirect a root
 # write or a helper execution to another inode.
 check_work_path() {
-  local dir=$1 prefix= comp rest owner mode
+  local dir=$1 create_missing=${2:-0} prefix= comp rest owner mode
 
   case $dir in
     /*) ;;
@@ -133,13 +133,18 @@ check_work_path() {
     esac
     prefix=$prefix/$comp
     [ -L "$prefix" ] && die 2 "--work path contains a symlink: $prefix"
-    [ -e "$prefix" ] || {
-      # Only the final component may be missing: creating a deeper path would
-      # silently drop the rest and put the verdict in the wrong directory.
-      [ -z "$rest" ] || die 2 "--work parent does not exist: $prefix"
-      WORK_NORMALIZED=$prefix
-      return 0
-    }
+    if [ ! -e "$prefix" ]; then
+      if [ "$create_missing" -eq 1 ]; then
+        mkdir -m 700 -- "$prefix" || die 2 "cannot create $prefix"
+      else
+        # Only the final component may be missing: creating a deeper path would
+        # silently drop the rest and put the verdict in the wrong directory.
+        [ -z "$rest" ] || die 2 "--work parent does not exist: $prefix"
+        WORK_NORMALIZED=$prefix
+        return 0
+      fi
+    fi
+    [ -d "$prefix" ] || die 2 "$prefix is not a directory"
     # A directory owned by another unprivileged user can be swapped after this
     # check, so only the caller or root may own an ancestor.
     owner=$(stat -c %u -- "$prefix") || die 2 "cannot stat $prefix"
@@ -147,10 +152,12 @@ check_work_path() {
       die 2 "--work ancestor $prefix is owned by uid $owner, not by $(id -u) or root"
     fi
     mode=$(stat -c %a -- "$prefix") || die 2 "cannot stat $prefix"
-    # Sticky world-writable directories such as /tmp are allowed: the sticky
-    # bit stops other users from renaming entries they do not own. A plain
-    # group/other writable ancestor is not.
-    if (( (0$mode & 022) != 0 && (0$mode & 01000) == 0 )); then
+    # Sticky world-writable ancestors such as /tmp are allowed: the sticky bit
+    # stops other users from renaming entries they do not own. A group/other
+    # writable leaf is never allowed: sticky does not stop creation of new
+    # entries between the emptiness check and chmod 700.
+    if (( (0$mode & 022) != 0 )) &&
+       { [ -z "$rest" ] || (( (0$mode & 01000) == 0 )); }; then
       die 2 "--work ancestor $prefix is writable by group or others (mode $mode)"
     fi
   done
@@ -161,7 +168,7 @@ prepare_work_dir() {
   local dir=$1 owner mode base
 
   if [ "$WORK_EXPLICIT" -eq 1 ]; then
-    check_work_path "$dir"
+    check_work_path "$dir" 0
     dir=$WORK_NORMALIZED
     if [ -e "$dir" ]; then
       [ -d "$dir" ] || die 2 "--work is not a directory: $dir"
@@ -177,28 +184,32 @@ prepare_work_dir() {
     fi
   else
     base=${XDG_CACHE_HOME:-$HOME/.cache}/nvdriver/scanout-gate
-    mkdir -p -m 700 -- "$base" || die 2 "cannot create $base"
+    # The default cache walks the same ancestor checks as --work, creating
+    # missing components one at a time with mode 0700 instead of mkdir -p.
+    check_work_path "$base" 1
     dir=$(mktemp -d -- "$base/run.XXXXXX") ||
       die 2 "cannot create a work directory under $base"
   fi
 
-  WORK=$(cd -P -- "$dir" && pwd -P) || die 2 "cannot enter work directory: $dir"
+  # Pin the directory first: everything below, including the probe and the
+  # helpers, goes through this descriptor and cannot be redirected by renaming
+  # the path. Owner and mode are rechecked through the descriptor.
+  WORK_DISPLAY=$dir
+  exec {WORK_FD}<"$dir" || die 2 "cannot pin work directory: $dir"
+  WORK=/proc/self/fd/$WORK_FD
   owner=$(stat -c %u -- "$WORK") || die 2 "cannot stat $WORK"
   [ "$owner" = "$(id -u)" ] ||
-    die 2 "$WORK is owned by uid $owner, not by $(id -u); refusing to exec helpers from it"
+    die 2 "$WORK_DISPLAY is owned by uid $owner, not by $(id -u); refusing to exec helpers from it"
   mode=$(stat -c %a -- "$WORK") || die 2 "cannot stat $WORK"
   if (( 0$mode & 022 )); then
-    die 2 "$WORK is writable by group or others (mode $mode); refusing to exec helpers from it"
+    die 2 "$WORK_DISPLAY is writable by group or others (mode $mode); refusing to exec helpers from it"
   fi
-  printf '#!/bin/sh\nexit 0\n' >"$WORK/.exec-probe" || die 2 "cannot write in $WORK"
-  chmod +x -- "$WORK/.exec-probe" || die 2 "cannot chmod in $WORK"
-  "$WORK/.exec-probe" 2>/dev/null || die 2 "$WORK cannot execute files (noexec mount?)"
+  printf '#!/bin/sh\nexit 0\n' >"$WORK/.exec-probe" || die 2 "cannot write in $WORK_DISPLAY"
+  chmod +x -- "$WORK/.exec-probe" || die 2 "cannot chmod in $WORK_DISPLAY"
+  "$WORK/.exec-probe" 2>/dev/null || die 2 "$WORK_DISPLAY cannot execute files (noexec mount?)"
   rm -f -- "$WORK/.exec-probe"
-  WORK_DISPLAY=$WORK
-  exec {WORK_FD}<"$WORK" || die 2 "cannot pin work directory: $WORK"
-  WORK=/proc/self/fd/$WORK_FD
   VERDICT_FILE=$WORK/verdict.txt
-  : >"$VERDICT_FILE" || die 2 "cannot write $VERDICT_FILE"
+  : >"$VERDICT_FILE" || die 2 "cannot write $WORK_DISPLAY/verdict.txt"
 }
 
 say() {
@@ -261,14 +272,33 @@ resolve_card
 # dropped master: DRM hands out master when nobody else has it, so a silent
 # fd-holder is enough to make the evidence ambiguous.
 drm_clients() {
-  ls -l /proc/[0-9]*/fd 2>/dev/null |
-    awk -v node="$1" '
-      /^\/proc\/[0-9]+\/fd:$/ { pid = $0; sub(/^\/proc\//, "", pid); sub(/\/fd:$/, "", pid); next }
-      $NF == node { print pid }
-    ' | sort -u | grep -vx "$$" || true
+  local node=$1
+  : >"$WORK/proc-fds"
+  : >"$WORK/proc-fds.err"
+  # ls exits non-zero when any /proc/<pid>/fd vanishes or is unreadable. A
+  # vanished process is harmless; an unreadable descriptor directory means the
+  # scan is incomplete and cannot prove the card is free.
+  LC_ALL=C ls -l /proc/[0-9]*/fd >"$WORK/proc-fds" 2>"$WORK/proc-fds.err" || true
+  grep -Ev 'No such file or directory' "$WORK/proc-fds.err" \
+    >"$WORK/proc-fds.err.filtered" || true
+  if [ -s "$WORK/proc-fds.err.filtered" ]; then
+    return 2
+  fi
+  awk -v node="$node" '
+    /^\/proc\/[0-9]+\/fd:$/ { pid = $0; sub(/^\/proc\//, "", pid); sub(/\/fd:$/, "", pid); next }
+    $NF == node { print pid }
+  ' "$WORK/proc-fds" | sort -u | grep -vx "$$" || true
 }
 
-CLIENTS=$(drm_clients "$CARD")
+CLIENT_SCAN=ok
+if ! CLIENTS=$(drm_clients "$CARD"); then
+  CLIENT_SCAN=incomplete
+  if [ "$FORCE" -eq 0 ]; then
+    note "cannot inspect every /proc/<pid>/fd: $(head -n 1 "$WORK/proc-fds.err.filtered" 2>/dev/null)"
+    die 2 "DRM client scan is incomplete; run as root (or pass --force to accept ambiguous evidence)"
+  fi
+  note "DRM client scan is incomplete; --force accepts ambiguous evidence"
+fi
 CLIENT_COUNT=$(printf '%s' "$CLIENTS" | grep -c . || true)
 if [ "$CLIENT_COUNT" -gt 0 ] && [ "$FORCE" -eq 0 ]; then
   note "these processes hold $CARD open: $(printf '%s ' $CLIENTS)"
@@ -277,6 +307,7 @@ fi
 
 say "CARD $CARD driver=$CARD_DRIVER clients=$CLIENT_COUNT"
 say "WORK $WORK_DISPLAY"
+[ "$CLIENT_SCAN" = ok ] || say "CLIENTS scan=incomplete forced=1"
 [ "$CLIENT_COUNT" -gt 0 ] && say "CLIENTS forced=1 pids=$(printf '%s ' $CLIENTS)"
 
 # --- build helpers --------------------------------------------------------
@@ -298,7 +329,7 @@ HELPER=$WORK/kms-scanout
 PROBE=$WORK/nv_conn_probe
 
 build_helper "$TOOLS_DIR/kms-scanout.c" "$HELPER" $(pkg-config --cflags --libs libdrm)
-build_helper "$TOOLS_DIR/nv_conn_probe.c" "$PROBE"
+build_helper "$TOOLS_DIR/nv_conn_probe.c" "$PROBE" $(pkg-config --cflags libdrm)
 
 # --- kernel log window ----------------------------------------------------
 #
@@ -354,7 +385,18 @@ if [ "${CONNECTED:-0}" -eq 0 ]; then
   say "VERDICT fail-probe"
   exit 4
 fi
-PROBE_LINE=$(grep -m 1 -E '^CONNECTOR [^ ]+ connected modes=[1-9]' "$WORK/probe.log")
+if [ -n "$CONNECTOR" ]; then
+  PROBE_LINE=$(awk -v name="$CONNECTOR" '
+    $1 == "CONNECTOR" && $2 == name && $3 == "connected" && $4 ~ /^modes=[1-9]/ { print; exit }
+  ' "$WORK/probe.log")
+else
+  PROBE_LINE=$(grep -m 1 -E '^CONNECTOR [^ ]+ connected modes=[1-9]' "$WORK/probe.log")
+fi
+if [ -z "$PROBE_LINE" ]; then
+  say "PROBE fail reason=connector-not-usable"
+  say "VERDICT fail-probe"
+  exit 4
+fi
 PROBE_CLASS=unknown
 case $PROBE_LINE in
   *' class=physical') PROBE_CLASS=physical ;;
@@ -362,13 +404,6 @@ case $PROBE_LINE in
 esac
 say "PROBE ${PROBE_LINE#CONNECTOR }"
 say "PROBE_CLASS $PROBE_CLASS"
-
-# Every CONNECTOR line from --list is one enumerated connector. Counting the
-# classes here costs nothing and does not depend on the optional ID probe.
-ENUM_TOTAL=$(grep -c '^CONNECTOR ' "$WORK/probe.log" || true)
-ENUM_VIRTUAL=$(grep -cE '^CONNECTOR .* class=virtual$' "$WORK/probe.log" || true)
-: "${ENUM_TOTAL:=0}"
-: "${ENUM_VIRTUAL:=0}"
 
 # The connector-ID mask comes from the driver's own ioctl, so it is meaningful
 # only while nvidia_rs owns the card: another driver's ioctl space would answer
@@ -383,15 +418,6 @@ elif "$PROBE" --card "$CARD" >"$WORK/display.log" 2>&1; then
 else
   say "CONNECTOR_IDS unavailable"
 fi
-# A fallback connector is typed as DP on this driver, so its class comes from
-# the selected EDID evidence. If every enumerated ID is virtual, the selected
-# one was fabricated too; a mixture is not provably physical either.
-if [ "$ENUM_TOTAL" -gt 0 ] && [ "$ENUM_VIRTUAL" -eq "$ENUM_TOTAL" ]; then
-  PROBE_CLASS=virtual
-elif [ "$ENUM_VIRTUAL" -gt 0 ]; then
-  PROBE_CLASS=unknown
-fi
-
 if [ "$PROBE_ONLY" -eq 1 ]; then
   log_window
   say "LOG $LOG_STATE errors=$LOG_ERRORS"
@@ -426,6 +452,11 @@ run_helper() {
   "$@" >"$WORK/stage1.log" 2>&1 &
   pid=$!
   CHILD=$pid
+  # A signal that arrived between the INTERRUPTED check and CHILD=$pid saw an
+  # empty CHILD and could not forward TERM. Do it now, before waiting.
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    kill -TERM "$pid" 2>/dev/null
+  fi
   wait "$pid"
   rc=$?
   CHILD=""
@@ -454,13 +485,26 @@ STAGE1_REASON="rc=$STAGE_RC"
 case $STAGE_RC in
   0)
     if grep -q '^RESULT pass ' "$WORK/stage1.log"; then
-      case $PROBE_CLASS in
-        physical) STAGE1=pass ;;
-        virtual) STAGE1=pass-virtual-only ;;
-        *) STAGE1=pass-connector-unknown ;;
+      RESULT_LINE=$(grep -m 1 '^RESULT pass ' "$WORK/stage1.log")
+      RESULT_CONNECTOR=$(printf '%s\n' "$RESULT_LINE" |
+        sed -n 's/.* connector=\([^ ]*\).*/\1/p')
+      RESULT_CLASS=$(printf '%s\n' "$RESULT_LINE" |
+        sed -n 's/.* class=\([a-z][a-z]*\).*/\1/p')
+      case $RESULT_CLASS in
+        physical|virtual) ;;
+        *) RESULT_CLASS=unknown ;;
       esac
-      STAGE1_REASON=$(grep -m 1 '^RESULT pass ' "$WORK/stage1.log")
-      STAGE1_REASON=${STAGE1_REASON#RESULT pass }
+      if [ -n "$CONNECTOR" ] && [ "$RESULT_CONNECTOR" != "$CONNECTOR" ]; then
+        STAGE1=fail
+        STAGE1_REASON="helper tested $RESULT_CONNECTOR, not requested $CONNECTOR"
+      else
+        case $RESULT_CLASS in
+          physical) STAGE1=pass ;;
+          virtual) STAGE1=pass-virtual-only ;;
+          *) STAGE1=pass-connector-unknown ;;
+        esac
+        STAGE1_REASON=${RESULT_LINE#RESULT pass }
+      fi
     else
       STAGE1=fail
       STAGE1_REASON="pass reported without a flip count"

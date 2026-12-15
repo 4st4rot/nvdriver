@@ -355,6 +355,10 @@ rmmod nvidia_rs
 Stage 3b ends by unbinding the PCI device and unloading `nvidia_rs`. Stage 3c
 expects the stack loaded and bound again: load it as described in
 [docs/INSTALL.md](INSTALL.md), and keep the display manager stopped for the run.
+On a headless-only host (a 3D controller with no display controller),
+`install.sh` defaults `LOAD_DESKTOP_KMS=0` and loads only `nvidia_rs` and the
+bridges. Rerun it with `LOAD_DESKTOP_KMS=1` (or load `nvidia_rs_modeset` and
+`nvidia_rs_drm modeset=1` yourself) before running this stage.
 
 Stages 3a/3b prove that RM, the engines and the device nodes come up. They say
 nothing about KMS: `validate_all.sh` and the oracles cover RM/UVM controls, not
@@ -372,10 +376,13 @@ sudo ./scanout-retest.sh --probe-only     # read-only: connectors + connector-ID
 It builds `tools/kms-scanout.c` and `tools/nv_conn_probe.c` into an exec-capable
 work directory (default `~/.cache/nvdriver/scanout-gate/run.<random>`). An
 explicit `--work` must be an absolute, empty or missing directory with no
-symlink component; its ancestors must be owned by the caller or root and must
-not be group/other-writable unless sticky. It refuses to run while another process
-holds the card open, takes over scanout for the flip stage, removes the test
-pattern again, and reads back a `dmesg` window. The window starts at the first
+symlink component; its ancestors must be owned by the caller or root and, unless
+sticky, not group/other-writable, and the work directory itself must not be
+group/other-writable even when sticky. The default cache base goes through the
+same ancestor checks, and the run directory is opened and verified through its
+descriptor before anything is written or executed in it. It refuses to run while
+another process holds the card open, takes over scanout for the flip stage,
+removes the test pattern again, and reads back a `dmesg` window. The window starts at the first
 occurrence of the last line of its initial read; a missing boundary is treated
 as `incomplete`, never as a complete window. Verdict lines go to stdout and to
 `<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
@@ -383,15 +390,19 @@ as `incomplete`, never as a complete window. Verdict lines go to stdout and to
 The helper classifies a connector `physical` only when it exposes a non-empty EDID
 blob, and `virtual` when its DRM type is `VIRTUAL`. Everything else is `unknown`:
 the headless fallback is typed as DisplayPort, so type alone cannot tell it apart
-from a real output.
+from a real output. The driver's headless fallback currently supplies a synthetic
+128-byte EDID, so until the driver exposes an explicit fallback marker such a
+connector can still be classified `physical`; on a host with no physical output,
+do not read a `pass` as scanout evidence. The verdict is taken from the connector
+the helper actually tested, not from the earlier `--list` selection.
 
 Read the verdict narrowly:
 
 | Verdict | Meaning |
 | --- | --- |
 | `pass` | atomic modeset, `--frames` (must be > 0) page flips confirmed by the driver's own page-flip events, pattern removed, log window complete and free of `nvidia_rs` errors |
-| `pass-virtual-only` | same, but every enumerated connector is classed virtual: the driver fabricated it because it found no physical output, so the KMS path works but no display engine was exercised |
-| `pass-connector-unknown` | same, but the connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
+| `pass-virtual-only` | same, but the tested connector is classed virtual: the driver fabricated it because it found no physical output, so the KMS path works but no display engine was exercised |
+| `pass-connector-unknown` | same, but the tested connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
 | `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
 | `fail*` | a stage failed; `<work>/stage1.log` and the log window name the reason |
 
