@@ -350,6 +350,45 @@ rmmod nvidia_rs
 > always takes precedence over runtime mode. Stage 3b is passed with **no** `bringup=` at all;
 > a well-meant `bringup=9` here turns this check into a staging run with no runtime to verify.
 
+### Stage 3c — Scanout gate (`scanout-retest.sh`)
+
+Stages 3a/3b prove that RM, the engines and the device nodes come up. They say
+nothing about KMS: `validate_all.sh` and the oracles cover RM/UVM controls, not
+whether an atomic commit reaches the display engine. `scanout-retest.sh` is that
+missing check, and it is the only per-tree evidence for the "scanout pending"
+rows in [README.md](../README.md):
+
+```sh
+# Stop whatever owns the display first (display manager, compositor service).
+sudo ./scanout-retest.sh                  # picks the card owned by nvidia_rs_drm
+sudo ./scanout-retest.sh --connector DP-1 --frames 240 --hold-ms 10000
+sudo ./scanout-retest.sh --probe-only     # read-only: connectors + NV0073 mask
+```
+
+It builds `tools/kms-scanout.c` and `tools/nv_conn_probe.c` into an exec-capable
+work directory (default `~/.cache/nvdriver/scanout-gate/run.<random>`; an explicit
+`--work` must be an absolute, empty or missing directory and is refused if any
+component of its path is a symlink), refuses to run while another process holds
+the card open,
+takes over scanout for the flip stage, removes the test pattern again, and reads
+back a `dmesg` window anchored at the last line of its initial read. Verdict lines
+go to stdout and to `<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
+
+Read the verdict narrowly:
+
+| Verdict | Meaning |
+| --- | --- |
+| `pass` | atomic modeset, `--frames` page flips confirmed by the driver's own page-flip events, pattern removed, log window complete and free of `nvidia_rs` errors |
+| `pass-virtual-only` | same, but the connector is one the driver fabricated (`Virtual-*`) because it found no physical output — the KMS path works, no display engine was exercised |
+| `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
+| `fail*` | a stage failed; `<work>/stage1.log` and the log window name the reason |
+
+A pass is not a claim about pixels. A commit the driver rejects while still
+delivering the flip event is only logged as a rate-limited warning
+(`kernel-open/nvidia-drm/nvidia_rs_drm.c`), so the helper cannot see it; that gap
+belongs to the driver, not to this gate, and a report should say "flips
+completed", not "scanout verified".
+
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
