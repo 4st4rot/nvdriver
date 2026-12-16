@@ -113,16 +113,21 @@ case $HOLD_MS in ''|*[!0-9]*) die 2 "--hold-ms must be a number" ;; esac
 # write or a helper execution to another inode.
 check_work_path() {
   local dir=$1 create_missing=${2:-0} prefix= comp rest owner mode
+  local -a parts=()
+  local i last
 
   case $dir in
     /*) ;;
     *) die 2 "--work must be an absolute path: $dir" ;;
   esac
+
+  # Normalize lexically before choosing the leaf: split on '/', dropping empty
+  # and "." components. Reject ".." instead of collapsing it. Without this,
+  # --work /tmp/work/. or /tmp/work// makes a sticky writable leaf look like
+  # an ancestor and skips the leaf restriction.
   rest=${dir#/}
   while [ -n "$rest" ]; do
     comp=${rest%%/*}
-    # The last component has no slash left; clear it so a final "." cannot
-    # repeat this loop forever (--work /tmp/gate/.).
     case $rest in
       */*) rest=${rest#*/} ;;
       *) rest= ;;
@@ -131,6 +136,12 @@ check_work_path() {
       ''|.) continue ;;
       ..) die 2 "--work must not contain .. components: $dir" ;;
     esac
+    parts+=("$comp")
+  done
+
+  last=$(( ${#parts[@]} - 1 ))
+  for ((i = 0; i <= last; i++)); do
+    comp=${parts[i]}
     prefix=$prefix/$comp
     [ -L "$prefix" ] && die 2 "--work path contains a symlink: $prefix"
     if [ ! -e "$prefix" ]; then
@@ -139,7 +150,7 @@ check_work_path() {
       else
         # Only the final component may be missing: creating a deeper path would
         # silently drop the rest and put the verdict in the wrong directory.
-        [ -z "$rest" ] || die 2 "--work parent does not exist: $prefix"
+        [ "$i" -eq "$last" ] || die 2 "--work parent does not exist: $prefix"
         WORK_NORMALIZED=$prefix
         return 0
       fi
@@ -157,7 +168,7 @@ check_work_path() {
     # writable leaf is never allowed: sticky does not stop creation of new
     # entries between the emptiness check and chmod 700.
     if (( (0$mode & 022) != 0 )) &&
-       { [ -z "$rest" ] || (( (0$mode & 01000) == 0 )); }; then
+       { [ "$i" -eq "$last" ] || (( (0$mode & 01000) == 0 )); }; then
       die 2 "--work ancestor $prefix is writable by group or others (mode $mode)"
     fi
   done
@@ -197,10 +208,10 @@ prepare_work_dir() {
   WORK_DISPLAY=$dir
   exec {WORK_FD}<"$dir" || die 2 "cannot pin work directory: $dir"
   WORK=/proc/self/fd/$WORK_FD
-  owner=$(stat -c %u -- "$WORK") || die 2 "cannot stat $WORK"
+  owner=$(stat -Lc %u -- "$WORK") || die 2 "cannot stat $WORK"
   [ "$owner" = "$(id -u)" ] ||
     die 2 "$WORK_DISPLAY is owned by uid $owner, not by $(id -u); refusing to exec helpers from it"
-  mode=$(stat -c %a -- "$WORK") || die 2 "cannot stat $WORK"
+  mode=$(stat -Lc %a -- "$WORK") || die 2 "cannot stat $WORK"
   if (( 0$mode & 022 )); then
     die 2 "$WORK_DISPLAY is writable by group or others (mode $mode); refusing to exec helpers from it"
   fi

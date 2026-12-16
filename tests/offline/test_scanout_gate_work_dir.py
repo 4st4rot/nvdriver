@@ -93,6 +93,18 @@ class TestWorkDir(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, proc.stderr)
             self.assertIn("writable by group or others", proc.stderr)
 
+    def test_rejects_sticky_writable_leaf_with_trailing_dot_or_slashes(self):
+        # A trailing "/." or "//" must not make the writable leaf look like an
+        # ancestor whose sticky bit is allowed.
+        for suffix in ("/.", "//"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "work"
+                work.mkdir()
+                work.chmod(0o1777)
+                proc = self.run_gate("--work", f"{work}{suffix}")
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("writable by group or others", proc.stderr)
+
     def test_rejects_group_writable_default_cache_base(self):
         # The default cache base is not passed through --work, so it has to go
         # through the same ancestor validation instead of a bare mkdir -p.
