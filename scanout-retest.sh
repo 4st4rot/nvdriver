@@ -229,6 +229,7 @@ note() {
 }
 
 VERDICT_PUBLISH_FAILED=0
+INTERRUPTED=0
 
 publish_failed() {
   VERDICT_PUBLISH_FAILED=1
@@ -239,12 +240,42 @@ say() {
   printf '%s\n' "$*" | tee -a "$VERDICT_FILE" || publish_failed
 }
 
+# Publish the single terminal verdict line and exit. If an earlier append
+# failed, the terminal line must not claim a pass in an incomplete file: it
+# becomes publish-failed (with the failure code when the run would have
+# succeeded), while another failure code is preserved. An interrupt recorded
+# before this point replaces the verdict with interrupted and exits 130.
+finish() {
+  local verdict=$1 code=$2 line
+
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    verdict=interrupted
+    code=130
+  elif [ "$VERDICT_PUBLISH_FAILED" -ne 0 ]; then
+    verdict=publish-failed
+    [ "$code" -eq 0 ] && code=2
+  fi
+  line="VERDICT $verdict"
+  if ! printf '%s\n' "$line" >>"$VERDICT_FILE" 2>/dev/null; then
+    publish_failed
+    line="VERDICT publish-failed"
+    [ "$code" -eq 0 ] && code=2
+  fi
+  printf '%s\n' "$line"
+  exit "$code"
+}
+
 # A failed append after the initial create must not leave a zero exit: the
-# work-directory verdict.txt is promised to carry the terminal line. Fail the
-# run when the normal exit status would have been success.
+# work-directory verdict.txt is promised to carry the terminal line. An
+# interrupt that arrives while the terminal line is printed still changes the
+# exit status to 130 (without appending a second terminal line).
 finalize_exit() {
   local status=$?
 
+  if [ "$INTERRUPTED" -ne 0 ] && [ "$status" -ne 130 ]; then
+    note "interrupted while publishing the report; treating the run as interrupted"
+    exit 130
+  fi
   if [ "$VERDICT_PUBLISH_FAILED" -ne 0 ] && [ "$status" -eq 0 ]; then
     note "verdict.txt was not written completely; treating the run as failed"
     exit 2
@@ -381,6 +412,8 @@ fi
 [ -n "$LOG_ANCHOR" ] || note "kernel log not readable; the run cannot show a log window"
 
 log_window() {
+  local rc
+
   LOG_STATE=unavailable
   LOG_ERRORS=0
   [ -n "$LOG_ANCHOR" ] || return 0
@@ -399,10 +432,20 @@ log_window() {
     LOG_STATE=incomplete
     return 0
   fi
-  LOG_STATE=complete
   LOG_ERRORS=$(grep -cE 'nvidia_rs[a-z_]*: .*(\*ERROR\*|[Rr]eject|[Ff]ail|[Tt]imeout)' \
     "$WORK/dmesg.window" 2>/dev/null)
-  : "${LOG_ERRORS:=0}"
+  rc=$?
+  case $rc in
+    0)
+      LOG_STATE=complete ;;
+    1)
+      LOG_STATE=complete
+      LOG_ERRORS=0 ;;
+    *)
+      LOG_STATE=incomplete
+      LOG_ERRORS=unavailable
+      return 0 ;;
+  esac
 }
 
 # --- probe ----------------------------------------------------------------
@@ -415,8 +458,7 @@ fi
 if [ "${CONNECTED:-0}" -eq 0 ]; then
   cat "$WORK/probe.log" >&2
   say "PROBE fail reason=no-connected-connector"
-  say "VERDICT fail-probe"
-  exit 4
+  finish "fail-probe" 4
 fi
 if [ -n "$CONNECTOR" ]; then
   PROBE_LINE=$(awk -v name="$CONNECTOR" '
@@ -427,8 +469,7 @@ else
 fi
 if [ -z "$PROBE_LINE" ]; then
   say "PROBE fail reason=connector-not-usable"
-  say "VERDICT fail-probe"
-  exit 4
+  finish "fail-probe" 4
 fi
 PROBE_CLASS=unknown
 case $PROBE_LINE in
@@ -455,11 +496,9 @@ if [ "$PROBE_ONLY" -eq 1 ]; then
   log_window
   say "LOG $LOG_STATE errors=$LOG_ERRORS"
   if [ "$PROBE_CLASS" = unknown ]; then
-    say "VERDICT probe-connector-unknown"
-    exit 1
+    finish "probe-connector-unknown" 1
   fi
-  say "VERDICT probe-ok"
-  exit 0
+  finish "probe-ok" 0
 fi
 
 # --- flip stage -----------------------------------------------------------
@@ -468,7 +507,6 @@ fi
 # the pattern on the CRTC, the child is the only thing that can take it down,
 # and a hold of a few seconds is long enough to be interrupted.
 CHILD=""
-INTERRUPTED=0
 forward_signal() {
   INTERRUPTED=1
   if [ -n "$CHILD" ]; then
@@ -565,8 +603,7 @@ say "LOG $LOG_STATE errors=$LOG_ERRORS"
 # helper cannot see a commit the driver rejected and quietly logged.
 NON_PHYSICAL=0
 if [ "$INTERRUPTED" -eq 1 ]; then
-  say "VERDICT interrupted"
-  exit 130
+  finish "interrupted" 130
 fi
 case $STAGE1 in
   pass) ;;
@@ -579,17 +616,14 @@ case $STAGE1 in
     # is also a nonzero exit.
     NON_PHYSICAL=1 ;;
   interrupted)
-    say "VERDICT interrupted"
-    exit 130 ;;
-  *) say "VERDICT fail"; exit 1 ;;
+    finish "interrupted" 130 ;;
+  *) finish "fail" 1 ;;
 esac
 case $LOG_STATE in
   complete) ;;
-  *) say "VERDICT ${STAGE1}-with-log-${LOG_STATE}"; exit 1 ;;
+  *) finish "${STAGE1}-with-log-${LOG_STATE}" 1 ;;
 esac
 if [ "$LOG_ERRORS" -gt 0 ]; then
-  say "VERDICT fail-driver-errors"
-  exit 1
+  finish "fail-driver-errors" 1
 fi
-say "VERDICT $STAGE1"
-[ "$NON_PHYSICAL" -eq 0 ] || exit 1
+finish "$STAGE1" "$NON_PHYSICAL"
