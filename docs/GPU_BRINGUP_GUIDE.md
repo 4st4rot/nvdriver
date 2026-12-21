@@ -400,7 +400,7 @@ Read the verdict narrowly:
 
 | Verdict | Meaning |
 | --- | --- |
-| `pass` | atomic modeset, `--frames` (must be > 0) page flips confirmed by the driver's own page-flip events, pattern removed, log window complete and free of `nvidia_rs` errors |
+| `pass` | atomic modeset, `--frames` (must be > 0) page flips confirmed by the driver's own page-flip events, disable request accepted, log window complete and free of `nvidia_rs` errors |
 | `pass-virtual-only` | same, but the tested connector is classed virtual: the driver fabricated it because it found no physical output, so the KMS path works but no display engine was exercised |
 | `pass-connector-unknown` | same, but the tested connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
 | `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |

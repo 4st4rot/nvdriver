@@ -24,9 +24,10 @@
 # result, and this script never claims more than it saw.
 #
 # Exit codes:
-#   0  probe and flip stage passed with a complete kernel log window
+#   0  probe passed with a known connector class, or the flip stage passed
+#      with a complete kernel log window
 #   1  a verdict failed, the log window could not back a pass, or the connector
-#      was not provably physical
+#      class was unknown
 #   2  usage or host tooling problem
 #   3  no card owned by the expected driver
 #   4  probe failed (no connected connector with modes)
@@ -223,13 +224,34 @@ prepare_work_dir() {
   : >"$VERDICT_FILE" || die 2 "cannot write $WORK_DISPLAY/verdict.txt"
 }
 
-say() {
-  printf '%s\n' "$*" | tee -a "$VERDICT_FILE"
-}
-
 note() {
   printf '%s: %s\n' "$PROG" "$*" >&2
 }
+
+VERDICT_PUBLISH_FAILED=0
+
+publish_failed() {
+  VERDICT_PUBLISH_FAILED=1
+  note "cannot append to $VERDICT_FILE"
+}
+
+say() {
+  printf '%s\n' "$*" | tee -a "$VERDICT_FILE" || publish_failed
+}
+
+# A failed append after the initial create must not leave a zero exit: the
+# work-directory verdict.txt is promised to carry the terminal line. Fail the
+# run when the normal exit status would have been success.
+finalize_exit() {
+  local status=$?
+
+  if [ "$VERDICT_PUBLISH_FAILED" -ne 0 ] && [ "$status" -eq 0 ]; then
+    note "verdict.txt was not written completely; treating the run as failed"
+    exit 2
+  fi
+  exit "$status"
+}
+trap finalize_exit EXIT
 
 prepare_work_dir "${WORK:-}"
 
@@ -432,6 +454,10 @@ fi
 if [ "$PROBE_ONLY" -eq 1 ]; then
   log_window
   say "LOG $LOG_STATE errors=$LOG_ERRORS"
+  if [ "$PROBE_CLASS" = unknown ]; then
+    say "VERDICT probe-connector-unknown"
+    exit 1
+  fi
   say "VERDICT probe-ok"
   exit 0
 fi
@@ -487,7 +513,8 @@ fi
 if [ "$INTERRUPTED" -eq 1 ]; then
   STAGE_RC=7
 fi
-trap - INT TERM HUP
+# Keep the handler installed through reporting: a signal during log_window or
+# the report still lets the common path publish TEARDOWN and VERDICT.
 
 log_window
 
@@ -529,6 +556,7 @@ case $STAGE_RC in
 esac
 say "STAGE1 $STAGE1 $STAGE1_REASON"
 grep -E '^(TEARDOWN|RESULT) ' "$WORK/stage1.log" | sed 's/^/  /' | tee -a "$VERDICT_FILE"
+[ "${PIPESTATUS[2]}" -eq 0 ] || publish_failed
 say "LOG $LOG_STATE errors=$LOG_ERRORS"
 
 # --- verdict --------------------------------------------------------------
@@ -536,6 +564,10 @@ say "LOG $LOG_STATE errors=$LOG_ERRORS"
 # A pass needs a complete log window with no driver errors in it, because the
 # helper cannot see a commit the driver rejected and quietly logged.
 NON_PHYSICAL=0
+if [ "$INTERRUPTED" -eq 1 ]; then
+  say "VERDICT interrupted"
+  exit 130
+fi
 case $STAGE1 in
   pass) ;;
   pass-virtual-only)
