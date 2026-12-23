@@ -72,7 +72,9 @@ usage: $PROG [options]
   -h, --help           this text
 
 Verdict lines go to stdout and to <work>/verdict.txt; the helpers, the raw
-stage output and the kernel log window stay in <work>.
+stage output and the kernel log window stay in <work>. A late signal can leave
+an earlier verdict line on stdout, so the exit status and <work>/verdict.txt
+are authoritative when the channels disagree.
 EOF
 }
 
@@ -240,13 +242,34 @@ say() {
   printf '%s\n' "$*" | tee -a "$VERDICT_FILE" || publish_failed
 }
 
+# Replace the existing terminal VERDICT line in verdict.txt without appending
+# another line. The original file is left untouched on failure.
+rewrite_terminal_verdict() {
+  local replacement=$1 tmp
+
+  tmp=$VERDICT_FILE.tmp.$$
+  if awk -v replacement="$replacement" '
+    NR > 1 { print prev }
+    { prev = $0 }
+    END { print replacement }
+  ' "$VERDICT_FILE" >"$tmp" 2>/dev/null &&
+     mv -f -- "$tmp" "$VERDICT_FILE" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null
+  return 1
+}
+
 # Publish the single terminal verdict line and exit. If an earlier append
 # failed, the terminal line must not claim a pass in an incomplete file: it
 # becomes publish-failed (with the failure code when the run would have
-# succeeded), while another failure code is preserved. An interrupt recorded
-# before this point replaces the verdict with interrupted and exits 130.
+# succeeded), while another failure code is preserved. If the file append
+# succeeds but the stdout write fails, the existing terminal verdict in
+# verdict.txt is replaced with publish-failed instead of leaving a stale pass.
+# An interrupt recorded before this point replaces the verdict with interrupted
+# and exits 130.
 finish() {
-  local verdict=$1 code=$2 line
+  local verdict=$1 code=$2 line written=0
 
   if [ "$INTERRUPTED" -ne 0 ]; then
     verdict=interrupted
@@ -256,7 +279,9 @@ finish() {
     [ "$code" -eq 0 ] && code=2
   fi
   line="VERDICT $verdict"
-  if ! printf '%s\n' "$line" >>"$VERDICT_FILE" 2>/dev/null; then
+  if printf '%s\n' "$line" >>"$VERDICT_FILE" 2>/dev/null; then
+    written=1
+  else
     publish_failed
     line="VERDICT publish-failed"
     [ "$code" -eq 0 ] && code=2
@@ -264,17 +289,23 @@ finish() {
   if ! printf '%s\n' "$line"; then
     note "cannot write the verdict to stdout"
     [ "$code" -eq 0 ] && code=2
+    if [ "$written" -eq 1 ] &&
+       ! rewrite_terminal_verdict "VERDICT publish-failed"; then
+      note "cannot replace the terminal verdict with publish-failed"
+    fi
   fi
   exit "$code"
 }
 
 # A failed append after the initial create must not leave a zero exit: the
-# work-directory verdict.txt is promised to carry the terminal line. An
-# interrupt that arrives after the terminal line was published must agree with
-# the exit status in both channels: replace the terminal verdict in verdict.txt
-# with interrupted instead of appending a second terminal line.
+# work-directory verdict.txt is promised to carry the terminal line. A signal
+# arriving after that line was written cannot retract stdout, so on a late
+# interrupt the terminal verdict in verdict.txt is replaced with interrupted
+# and the exit status becomes 130; stdout may still show the earlier line.
+# Consumers must treat the exit status and verdict.txt as authoritative when
+# the two channels disagree.
 finalize_exit() {
-  local status=$? tmp last
+  local status=$? last
 
   if [ "$INTERRUPTED" -ne 0 ] && [ "$status" -ne 130 ]; then
     note "interrupted while publishing the report; treating the run as interrupted"
@@ -282,13 +313,7 @@ finalize_exit() {
       last=$(tail -n 1 -- "$VERDICT_FILE" 2>/dev/null)
       case $last in
         VERDICT\ *)
-          tmp=$VERDICT_FILE.tmp.$$
-          if awk 'NR > 1 { print prev } { prev = $0 } END { print "VERDICT interrupted" }' \
-               "$VERDICT_FILE" >"$tmp" 2>/dev/null &&
-             mv -f -- "$tmp" "$VERDICT_FILE" 2>/dev/null; then
-            :
-          else
-            rm -f -- "$tmp" 2>/dev/null
+          if ! rewrite_terminal_verdict "VERDICT interrupted"; then
             note "cannot replace the terminal verdict with interrupted"
           fi
           ;;
@@ -419,6 +444,44 @@ say "WORK $WORK_DISPLAY"
 [ "$CLIENT_SCAN" = ok ] || say "CLIENTS scan=incomplete forced=1"
 [ "$CLIENT_COUNT" -gt 0 ] && say "CLIENTS forced=1 pids=$(printf '%s ' $CLIENTS)"
 
+# Install the signal handler before any helper build or probe, so an interrupt
+# during a build, probe or connector-ID ioctl still ends in the common
+# reporting path.
+CHILD=""
+forward_signal() {
+  INTERRUPTED=1
+  if [ -n "$CHILD" ]; then
+    kill -TERM "$CHILD" 2>/dev/null
+    # Wait here so the helper's own teardown finishes before the common path
+    # prints TEARDOWN/VERDICT. The outer wait may then return 127; the forced
+    # STAGE_RC=7 below is the status that matters.
+    wait "$CHILD" 2>/dev/null
+    CHILD=""
+  fi
+  note "interrupt received; the helper was asked to remove the test pattern"
+}
+trap forward_signal INT TERM HUP
+
+# Run a command in the background so forward_signal can terminate and reap it
+# before the reporting path runs.
+run_tracked() {
+  local logfile=$1 rc pid
+
+  shift
+  "$@" >"$logfile" 2>&1 &
+  pid=$!
+  CHILD=$pid
+  # A signal that arrived between the INTERRUPTED check and CHILD=$pid saw an
+  # empty CHILD and could not forward TERM. Do it now, before waiting.
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    kill -TERM "$pid" 2>/dev/null
+  fi
+  wait "$pid"
+  rc=$?
+  CHILD=""
+  return "$rc"
+}
+
 # --- build helpers --------------------------------------------------------
 
 command -v "$CC" >/dev/null || die 2 "no C compiler: $CC"
@@ -429,9 +492,19 @@ pkg-config --exists libdrm || die 2 "libdrm development files not found"
 build_helper() {
   local src=$1 out=$2
 
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    finish "interrupted" 130
+  fi
   shift 2
-  "$CC" -O2 -Wall -Wextra -o "$out" "$src" "$@" 2>>"$WORK/build.log" ||
+  if ! "$CC" -O2 -Wall -Wextra -o "$out" "$src" "$@" 2>>"$WORK/build.log"; then
+    if [ "$INTERRUPTED" -ne 0 ]; then
+      finish "interrupted" 130
+    fi
     die 5 "cannot build $src (see $WORK/build.log)"
+  fi
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    finish "interrupted" 130
+  fi
 }
 
 HELPER=$WORK/kms-scanout
@@ -493,26 +566,13 @@ log_window() {
   esac
 }
 
-# Install the signal handler before the first probe, so an interrupt during
-# probe or the connector-ID ioctl still ends in the common reporting path.
-CHILD=""
-forward_signal() {
-  INTERRUPTED=1
-  if [ -n "$CHILD" ]; then
-    kill -TERM "$CHILD" 2>/dev/null
-    # Wait here so the helper's own teardown finishes before the common path
-    # prints TEARDOWN/VERDICT. The outer wait may then return 127; the forced
-    # STAGE_RC=7 below is the status that matters.
-    wait "$CHILD" 2>/dev/null
-    CHILD=""
-  fi
-  note "interrupt received; the helper was asked to remove the test pattern"
-}
-trap forward_signal INT TERM HUP
+if [ "$INTERRUPTED" -ne 0 ]; then
+  finish "interrupted" 130
+fi
 
 # --- probe ----------------------------------------------------------------
 
-if "$HELPER" --card "$CARD" --list >"$WORK/probe.log" 2>&1; then
+if run_tracked "$WORK/probe.log" "$HELPER" --card "$CARD" --list; then
   CONNECTED=$(grep -cE '^CONNECTOR [^ ]+ connected modes=[1-9]' "$WORK/probe.log")
   CONNECTED_RC=$?
   if [ "$CONNECTED_RC" -gt 1 ]; then
@@ -520,6 +580,9 @@ if "$HELPER" --card "$CARD" --list >"$WORK/probe.log" 2>&1; then
   fi
 else
   CONNECTED=0
+fi
+if [ "$INTERRUPTED" -ne 0 ]; then
+  finish "interrupted" 130
 fi
 if [ "${CONNECTED:-0}" -eq 0 ]; then
   cat "$WORK/probe.log" >&2
@@ -551,18 +614,23 @@ say "PROBE_CLASS $PROBE_CLASS"
 # synthetic fallback IDs, and is not a raw hardware NV0073 mask.
 if [ "$CARD_DRIVER" != nvidia_rs ]; then
   say "CONNECTOR_IDS not-applicable driver=$CARD_DRIVER"
-elif "$PROBE" --card "$CARD" >"$WORK/display.log" 2>&1; then
-  ENUM_MASK=$(grep -m 1 '^CONNECTOR_ID_MASK=' "$WORK/display.log")
-  ENUM_MASK_RC=$?
-  ENUM_COUNT=$(grep -m 1 '^CONNECTOR_ID_COUNT=' "$WORK/display.log")
-  ENUM_COUNT_RC=$?
-  if [ "$ENUM_MASK_RC" -gt 1 ] || [ "$ENUM_COUNT_RC" -gt 1 ]; then
-    say "CONNECTOR_IDS unavailable"
-  else
-    say "CONNECTOR_IDS ${ENUM_MASK:-mask=unparsed} ${ENUM_COUNT:-count=unparsed}"
-  fi
 else
-  say "CONNECTOR_IDS unavailable"
+  if run_tracked "$WORK/display.log" "$PROBE" --card "$CARD"; then
+    ENUM_MASK=$(grep -m 1 '^CONNECTOR_ID_MASK=' "$WORK/display.log")
+    ENUM_MASK_RC=$?
+    ENUM_COUNT=$(grep -m 1 '^CONNECTOR_ID_COUNT=' "$WORK/display.log")
+    ENUM_COUNT_RC=$?
+    if [ "$ENUM_MASK_RC" -gt 1 ] || [ "$ENUM_COUNT_RC" -gt 1 ]; then
+      say "CONNECTOR_IDS unavailable"
+    else
+      say "CONNECTOR_IDS ${ENUM_MASK:-mask=unparsed} ${ENUM_COUNT:-count=unparsed}"
+    fi
+  elif [ "$INTERRUPTED" -eq 0 ]; then
+    say "CONNECTOR_IDS unavailable"
+  fi
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    finish "interrupted" 130
+  fi
 fi
 if [ "$PROBE_ONLY" -eq 1 ]; then
   log_window
@@ -579,20 +647,7 @@ fi
 # the pattern on the CRTC, the child is the only thing that can take it down,
 # and a hold of a few seconds is long enough to be interrupted.
 run_helper() {
-  local rc pid
-
-  "$@" >"$WORK/stage1.log" 2>&1 &
-  pid=$!
-  CHILD=$pid
-  # A signal that arrived between the INTERRUPTED check and CHILD=$pid saw an
-  # empty CHILD and could not forward TERM. Do it now, before waiting.
-  if [ "$INTERRUPTED" -ne 0 ]; then
-    kill -TERM "$pid" 2>/dev/null
-  fi
-  wait "$pid"
-  rc=$?
-  CHILD=""
-  return "$rc"
+  run_tracked "$WORK/stage1.log" "$@"
 }
 
 STAGE_RC=0
