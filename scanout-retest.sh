@@ -261,19 +261,39 @@ finish() {
     line="VERDICT publish-failed"
     [ "$code" -eq 0 ] && code=2
   fi
-  printf '%s\n' "$line"
+  if ! printf '%s\n' "$line"; then
+    note "cannot write the verdict to stdout"
+    [ "$code" -eq 0 ] && code=2
+  fi
   exit "$code"
 }
 
 # A failed append after the initial create must not leave a zero exit: the
 # work-directory verdict.txt is promised to carry the terminal line. An
-# interrupt that arrives while the terminal line is printed still changes the
-# exit status to 130 (without appending a second terminal line).
+# interrupt that arrives after the terminal line was published must agree with
+# the exit status in both channels: replace the terminal verdict in verdict.txt
+# with interrupted instead of appending a second terminal line.
 finalize_exit() {
-  local status=$?
+  local status=$? tmp last
 
   if [ "$INTERRUPTED" -ne 0 ] && [ "$status" -ne 130 ]; then
     note "interrupted while publishing the report; treating the run as interrupted"
+    if [ -n "${VERDICT_FILE:-}" ] && [ -f "$VERDICT_FILE" ]; then
+      last=$(tail -n 1 -- "$VERDICT_FILE" 2>/dev/null)
+      case $last in
+        VERDICT\ *)
+          tmp=$VERDICT_FILE.tmp.$$
+          if awk 'NR > 1 { print prev } { prev = $0 } END { print "VERDICT interrupted" }' \
+               "$VERDICT_FILE" >"$tmp" 2>/dev/null &&
+             mv -f -- "$tmp" "$VERDICT_FILE" 2>/dev/null; then
+            :
+          else
+            rm -f -- "$tmp" 2>/dev/null
+            note "cannot replace the terminal verdict with interrupted"
+          fi
+          ;;
+      esac
+    fi
     exit 130
   fi
   if [ "$VERDICT_PUBLISH_FAILED" -ne 0 ] && [ "$status" -eq 0 ]; then
@@ -336,22 +356,43 @@ resolve_card
 # dropped master: DRM hands out master when nobody else has it, so a silent
 # fd-holder is enough to make the evidence ambiguous.
 drm_clients() {
-  local node=$1
-  : >"$WORK/proc-fds"
-  : >"$WORK/proc-fds.err"
+  local node=$1 ls_rc grep_rc awk_rc sort_rc
+
+  : >"$WORK/proc-fds" || return 2
+  : >"$WORK/proc-fds.err" || return 2
   # ls exits non-zero when any /proc/<pid>/fd vanishes or is unreadable. A
   # vanished process is harmless; an unreadable descriptor directory means the
   # scan is incomplete and cannot prove the card is free.
-  LC_ALL=C ls -l /proc/[0-9]*/fd >"$WORK/proc-fds" 2>"$WORK/proc-fds.err" || true
+  LC_ALL=C ls -l /proc/[0-9]*/fd >"$WORK/proc-fds" 2>"$WORK/proc-fds.err"
+  ls_rc=$?
   grep -Ev 'No such file or directory' "$WORK/proc-fds.err" \
-    >"$WORK/proc-fds.err.filtered" || true
-  if [ -s "$WORK/proc-fds.err.filtered" ]; then
+    >"$WORK/proc-fds.err.filtered"
+  grep_rc=$?
+  if [ "$ls_rc" -ne 0 ] && [ "$ls_rc" -ne 2 ]; then
+    return 2
+  fi
+  if [ "$grep_rc" -gt 1 ] || [ -s "$WORK/proc-fds.err.filtered" ]; then
     return 2
   fi
   awk -v node="$node" '
     /^\/proc\/[0-9]+\/fd:$/ { pid = $0; sub(/^\/proc\//, "", pid); sub(/\/fd:$/, "", pid); next }
     $NF == node { print pid }
-  ' "$WORK/proc-fds" | sort -u | grep -vx "$$" || true
+  ' "$WORK/proc-fds" >"$WORK/proc-clients.awk"
+  awk_rc=$?
+  if [ "$awk_rc" -ne 0 ]; then
+    return 2
+  fi
+  sort -u "$WORK/proc-clients.awk" >"$WORK/proc-clients.sorted"
+  sort_rc=$?
+  if [ "$sort_rc" -ne 0 ]; then
+    return 2
+  fi
+  grep -vx "$$" "$WORK/proc-clients.sorted"
+  grep_rc=$?
+  if [ "$grep_rc" -gt 1 ]; then
+    return 2
+  fi
+  return 0
 }
 
 CLIENT_SCAN=ok
@@ -363,7 +404,11 @@ if ! CLIENTS=$(drm_clients "$CARD"); then
   fi
   note "DRM client scan is incomplete; --force accepts ambiguous evidence"
 fi
-CLIENT_COUNT=$(printf '%s' "$CLIENTS" | grep -c . || true)
+CLIENT_COUNT=$(printf '%s' "$CLIENTS" | grep -c .)
+CLIENT_COUNT_RC=$?
+if [ "$CLIENT_COUNT_RC" -gt 1 ]; then
+  die 2 "cannot count DRM clients"
+fi
 if [ "$CLIENT_COUNT" -gt 0 ] && [ "$FORCE" -eq 0 ]; then
   note "these processes hold $CARD open: $(printf '%s ' $CLIENTS)"
   die 2 "the card is in use; stop the owner first, or pass --force to accept ambiguous evidence"
@@ -448,10 +493,31 @@ log_window() {
   esac
 }
 
+# Install the signal handler before the first probe, so an interrupt during
+# probe or the connector-ID ioctl still ends in the common reporting path.
+CHILD=""
+forward_signal() {
+  INTERRUPTED=1
+  if [ -n "$CHILD" ]; then
+    kill -TERM "$CHILD" 2>/dev/null
+    # Wait here so the helper's own teardown finishes before the common path
+    # prints TEARDOWN/VERDICT. The outer wait may then return 127; the forced
+    # STAGE_RC=7 below is the status that matters.
+    wait "$CHILD" 2>/dev/null
+    CHILD=""
+  fi
+  note "interrupt received; the helper was asked to remove the test pattern"
+}
+trap forward_signal INT TERM HUP
+
 # --- probe ----------------------------------------------------------------
 
 if "$HELPER" --card "$CARD" --list >"$WORK/probe.log" 2>&1; then
-  CONNECTED=$(grep -cE '^CONNECTOR [^ ]+ connected modes=[1-9]' "$WORK/probe.log" || true)
+  CONNECTED=$(grep -cE '^CONNECTOR [^ ]+ connected modes=[1-9]' "$WORK/probe.log")
+  CONNECTED_RC=$?
+  if [ "$CONNECTED_RC" -gt 1 ]; then
+    die 2 "cannot read $WORK/probe.log"
+  fi
 else
   CONNECTED=0
 fi
@@ -486,9 +552,15 @@ say "PROBE_CLASS $PROBE_CLASS"
 if [ "$CARD_DRIVER" != nvidia_rs ]; then
   say "CONNECTOR_IDS not-applicable driver=$CARD_DRIVER"
 elif "$PROBE" --card "$CARD" >"$WORK/display.log" 2>&1; then
-  ENUM_MASK=$(grep -m 1 '^CONNECTOR_ID_MASK=' "$WORK/display.log" || true)
-  ENUM_COUNT=$(grep -m 1 '^CONNECTOR_ID_COUNT=' "$WORK/display.log" || true)
-  say "CONNECTOR_IDS ${ENUM_MASK:-mask=unparsed} ${ENUM_COUNT:-count=unparsed}"
+  ENUM_MASK=$(grep -m 1 '^CONNECTOR_ID_MASK=' "$WORK/display.log")
+  ENUM_MASK_RC=$?
+  ENUM_COUNT=$(grep -m 1 '^CONNECTOR_ID_COUNT=' "$WORK/display.log")
+  ENUM_COUNT_RC=$?
+  if [ "$ENUM_MASK_RC" -gt 1 ] || [ "$ENUM_COUNT_RC" -gt 1 ]; then
+    say "CONNECTOR_IDS unavailable"
+  else
+    say "CONNECTOR_IDS ${ENUM_MASK:-mask=unparsed} ${ENUM_COUNT:-count=unparsed}"
+  fi
 else
   say "CONNECTOR_IDS unavailable"
 fi
@@ -506,21 +578,6 @@ fi
 # The helper runs in the background so a signal can be forwarded to it: with
 # the pattern on the CRTC, the child is the only thing that can take it down,
 # and a hold of a few seconds is long enough to be interrupted.
-CHILD=""
-forward_signal() {
-  INTERRUPTED=1
-  if [ -n "$CHILD" ]; then
-    kill -TERM "$CHILD" 2>/dev/null
-    # Wait here so the helper's own teardown finishes before the common path
-    # prints TEARDOWN/VERDICT. The outer wait may then return 127; the forced
-    # STAGE_RC=7 below is the status that matters.
-    wait "$CHILD" 2>/dev/null
-    CHILD=""
-  fi
-  note "interrupt received; the helper was asked to remove the test pattern"
-}
-trap forward_signal INT TERM HUP
-
 run_helper() {
   local rc pid
 
@@ -594,7 +651,12 @@ case $STAGE_RC in
 esac
 say "STAGE1 $STAGE1 $STAGE1_REASON"
 grep -E '^(TEARDOWN|RESULT) ' "$WORK/stage1.log" | sed 's/^/  /' | tee -a "$VERDICT_FILE"
-[ "${PIPESTATUS[2]}" -eq 0 ] || publish_failed
+TEARDOWN_PIPE=("${PIPESTATUS[@]}")
+if [ "${TEARDOWN_PIPE[0]}" -gt 1 ] ||
+   [ "${TEARDOWN_PIPE[1]}" -ne 0 ] ||
+   [ "${TEARDOWN_PIPE[2]}" -ne 0 ]; then
+  publish_failed
+fi
 say "LOG $LOG_STATE errors=$LOG_ERRORS"
 
 # --- verdict --------------------------------------------------------------
@@ -623,7 +685,7 @@ case $LOG_STATE in
   complete) ;;
   *) finish "${STAGE1}-with-log-${LOG_STATE}" 1 ;;
 esac
-if [ "$LOG_ERRORS" -gt 0 ]; then
+if [ -n "$LOG_ERRORS" ] && [ "$LOG_ERRORS" -gt 0 ]; then
   finish "fail-driver-errors" 1
 fi
 finish "$STAGE1" "$NON_PHYSICAL"
