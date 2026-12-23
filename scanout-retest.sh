@@ -286,6 +286,10 @@ finish() {
     line="VERDICT publish-failed"
     [ "$code" -eq 0 ] && code=2
   fi
+  # A closed stdout reader must make the write fail and reach this branch
+  # instead of killing the shell with SIGPIPE before the stored verdict is
+  # updated.
+  trap '' PIPE
   if ! printf '%s\n' "$line"; then
     note "cannot write the verdict to stdout"
     [ "$code" -eq 0 ] && code=2
@@ -490,20 +494,30 @@ pkg-config --exists libdrm || die 2 "libdrm development files not found"
 
 : >"$WORK/build.log"
 build_helper() {
-  local src=$1 out=$2
+  local src=$1 out=$2 pid rc
 
   if [ "$INTERRUPTED" -ne 0 ]; then
     finish "interrupted" 130
   fi
   shift 2
-  if ! "$CC" -O2 -Wall -Wextra -o "$out" "$src" "$@" 2>>"$WORK/build.log"; then
-    if [ "$INTERRUPTED" -ne 0 ]; then
-      finish "interrupted" 130
-    fi
-    die 5 "cannot build $src (see $WORK/build.log)"
+  # Track the compiler like the probes: a foreground build would defer the
+  # signal trap until cc exits and leave the compiler uncancelled.
+  "$CC" -O2 -Wall -Wextra -o "$out" "$src" "$@" 2>>"$WORK/build.log" &
+  pid=$!
+  CHILD=$pid
+  # A signal that arrived between the INTERRUPTED check and CHILD=$pid saw an
+  # empty CHILD and could not forward TERM. Do it now, before waiting.
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    kill -TERM "$pid" 2>/dev/null
   fi
+  wait "$pid"
+  rc=$?
+  CHILD=""
   if [ "$INTERRUPTED" -ne 0 ]; then
     finish "interrupted" 130
+  fi
+  if [ "$rc" -ne 0 ]; then
+    die 5 "cannot build $src (see $WORK/build.log)"
   fi
 }
 
