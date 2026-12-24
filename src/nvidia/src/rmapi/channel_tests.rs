@@ -28,7 +28,7 @@ use super::status;
 use super::system::Gpu;
 use super::vaspace::{self, VaSpace};
 use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
-use crate::mmu::ramin::Aperture;
+use crate::mmu::{ramin::Aperture, vram};
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
 use std::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
@@ -9651,6 +9651,119 @@ fn fifo_info_gives_the_capacities_of_stock() {
         assert_eq!(values, [stock[0], stock[1], 0xa5a5_a5a5], "{boot:#x}");
         put(&mut params, 0, 0x101);
         assert_eq!(world.control(SUBDEVICE, FIFO_GET_INFO, &params).0, 0x3a);
+    }
+}
+
+/// NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO: replies of stock 580.178.04 (`_nv057663rm`) to a block of
+/// 0xa5 bytes, executed offline after stock's start, with the number of L2 partitions and `HEAP_SIZE`
+/// in KiB that stock gives in 0x20801303 (indices 0x22 and 9). GV100: 16 partitions as in stock, but
+/// the heap of nvdriver, because stock's heap was not executed there.
+#[test]
+fn fb_region_is_the_client_heap_as_in_stock() {
+    const REGION_INFO: u32 = 0x2080_1320;
+    let fb_info = |world: &mut World, index: u32| {
+        let mut params = [0u8; 1028];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, index);
+        let (status, reply) = world.control(SUBDEVICE, 0x2080_1303, &params);
+        assert_eq!(status, 0);
+        word(&reply, 8)
+    };
+    let geometry = |ltc_count| gpu::FbGeometry {
+        ltc_count,
+        ..gpu::FbGeometry::gv100_default()
+    };
+    for (boot, pci, total, ltcs, heap_kib) in [
+        (0x1170_00a2, 0x1380, 0x8000_0000u64, 2, 0x1f_26c0u32),
+        (0x1320_00a1, 0x1b38, 0x5_a000_0000, 12, 0x165_e7c0),
+        (0x1400_00a1, 0x1db5, 0x8_0000_0000, 16, 0x1fb_b000),
+    ] {
+        let mut world = chip_world(boot, pci, 0);
+        // No engine yet: no region, and nothing but the count is written.
+        let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0xa5; 904]);
+        assert_eq!(
+            (status, word(&reply, 0), word(&reply, 0x380)),
+            (0x56, 0, 0xa5a5_a5a5)
+        );
+
+        let last = (u64::from(heap_kib) << 10) - 1;
+        let facts = world.node.gpus.facts_mut(GPU).unwrap();
+        facts.vram_total_bytes = total;
+        facts.video = Some(VideoRegion { base: 0, last });
+        facts.fb_geo = Some(geometry(ltcs));
+        facts.bars = Some(gpu::PciBars {
+            bar0: 0,
+            bar0_size: 0x100_0000,
+            bar1: 0,
+            bar1_size: 0x1000_0000,
+            bar2: 0,
+            bar2_size: 0x200_0000,
+        });
+        let mut stock = [0xa5u8; 904];
+        put(&mut stock, 0, 1);
+        for entry in stock[8..].as_chunks_mut::<0x38>().0 {
+            entry[..0x1f].fill(0);
+            entry[0x1f..0x31].fill(1);
+        }
+        stock[0x10..0x18].copy_from_slice(&last.to_le_bytes());
+        put(&mut stock, 0x20, ltcs);
+        stock[0x24..0x26].fill(1);
+        stock[0x27..0x39].fill(0);
+        let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0xa5; 904]);
+        assert_eq!(status, 0);
+        assert_eq!(reply[..], stock[..], "{boot:#x}");
+        assert_eq!(
+            (fb_info(&mut world, 9), fb_info(&mut world, 0x22)),
+            (heap_kib, ltcs)
+        );
+        assert_eq!(world.control(SUBDEVICE, REGION_INFO, &[0; 903]).0, 0x1f);
+
+        // nvdriver's own heap: all memory, a P40 without ECC, `vram_limit_mb`, the UVM window.
+        for (memory, limit_mb, uvm) in [
+            (total, 0, false),
+            (0x6_0000_0000, 0, false),
+            (total, 1024, false),
+            (total, 300, false),
+            (total, 0, true),
+        ] {
+            let memory = vram::clamp_vram_bytes(memory, limit_mb);
+            let (_, floor, last) = if ltcs == 16 {
+                vram::gv100_vram_window(memory)
+            } else {
+                vram::legacy_vram_window(memory)
+            };
+            let last = vram::uvm_pma_layout(uvm, floor, last).0;
+            let facts = world.node.gpus.facts_mut(GPU).unwrap();
+            facts.vram_total_bytes = memory;
+            facts.video = Some(VideoRegion { base: 0, last });
+            let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0; 904]);
+            let limit = u64::from(word(&reply, 0x14)) << 32 | u64::from(word(&reply, 0x10));
+            assert_eq!((status, limit), (0, last));
+            assert_eq!(limit + 1, u64::from(fb_info(&mut world, 9)) << 10);
+        }
+
+        // Stopped again.
+        world.node.gpus.facts_mut(GPU).unwrap().video = None;
+        let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0; 904]);
+        assert_eq!((status, word(&reply, 0)), (0x56, 0));
+    }
+
+    // GM108, GM200 and GP100: the reply of stock is not proven.
+    for (boot, pci) in [
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c2),
+        (0x1300_00a1, 0x15f8),
+    ] {
+        let mut world = chip_world(boot, pci, 0);
+        let facts = world.node.gpus.facts_mut(GPU).unwrap();
+        facts.vram_total_bytes = 0x8000_0000;
+        facts.video = Some(VideoRegion {
+            base: 0,
+            last: 0x6fff_ffff,
+        });
+        facts.fb_geo = Some(geometry(2));
+        let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0; 904]);
+        assert_eq!((status, word(&reply, 0)), (0x56, 0), "{boot:#x}");
     }
 }
 

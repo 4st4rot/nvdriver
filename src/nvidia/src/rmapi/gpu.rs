@@ -3376,6 +3376,18 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
+    /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if
+    /// the framebuffer registers were not readable. Also `None` on GM108 and GM200 to GP100: their
+    /// answer in stock was not executed.
+    fn fb_region(&self) -> Option<(VideoRegion, u32)> {
+        match self.arch() {
+            [0x110, 7, _] | [0x130, 2 | 4 | 6 | 7 | 8, _] | [0x140, 0, _] => {
+                Some((self.video?, self.fb_geo?.ltc_count))
+            }
+            _ => None,
+        }
+    }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
     /// `channels` is the number of channel ids of the GPU. The indices without a proven
     /// value (0, 4, 6 to 9) give 0, as before.
@@ -15254,6 +15266,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 put(params, 4, in_use);
                 status::OK
             }
+            // `_nv057663rm`: without a region the fixed answer stays, no region and NOT_SUPPORTED.
+            ctrl_ext3::CMD_FB_1320 => match gpu.fb_region() {
+                Some((heap, ltcs)) => ctrl_ext3::one_fb_region(params, heap.base, heap.last, ltcs),
+                None => {
+                    super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED)
+                }
+            },
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
