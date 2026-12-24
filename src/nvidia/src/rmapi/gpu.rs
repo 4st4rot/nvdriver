@@ -5367,8 +5367,11 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
             0x18 | 0x1a | 0x35 => 0x1,
             0x1b | 0x25 => 0x10,
             0x1c | 0x1e => 0x3,
-            0x1d => sm_count * 64,
+            // GPU_CORE_COUNT, `_nv032881rm` / `_nv032882rm`: the same rule on every chip.
+            0x1d => tpc_count * 128,
             0x20 | 0x28 | 0x2b | 0x2d => 0x2,
+            // TENSOR_CORE_COUNT, `_nv033141rm`: none on Maxwell and Pascal.
+            0x23 if matches!(arch[0], 0x110 | 0x120 | 0x130) => 0,
             0x23 => sm_count * 8,
             0x2c | 0x2e => 0x40,
             0x34 => 0xf,

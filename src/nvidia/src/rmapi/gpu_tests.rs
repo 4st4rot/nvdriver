@@ -13752,6 +13752,60 @@ fn gr_info_matches_stock_gtx_850m() {
     assert_eq!(got, STOCK);
 }
 
+/// The GPU core count (index 0x1d, what `nvmlDeviceGetNumGpuCores` reads) and the tensor core count (0x23).
+/// GP102: 580.178.04 run offline with the registers of a Tesla P40. GM107: the GTX 850M above. The other rows follow
+/// from the TPC count, which stock multiplies by 128 on every one of these chips. Stock counts one SM in a TPC from
+/// GM107 to GP108 (`_nv033076rm`), GP100 too. The old code, 64 cores for each SM, fails on the rows of GM108, GM206,
+/// GP100, GP102 and GP107, with half the cores. GM107 and GV100 were right.
+#[test]
+fn gr_info_core_counts_follow_the_chip() {
+    #[rustfmt::skip]
+    const CHIPS: [(u32, u32, &[u32], [u32; 4]); 7] = [
+        // PMC_BOOT_0, PCI id, TPC mask of each GPC, [SMs, TPCs, GPU cores, tensor cores]
+        (0x1170_00a2, 0x1391_10de, &[0x1f], [5, 5, 640, 0]),
+        (0x1180_00a2, 0x1340_10de, &[0x07], [3, 3, 384, 0]),
+        (0x1260_00a1, 0x1401_10de, &[0x0f; 2], [8, 8, 1024, 0]),
+        (0x1300_00a1, 0x15f8_10de, &[0x1f, 0x1f, 0x1f, 0x1f, 0x0f, 0x0f], [28, 28, 3584, 0]),
+        (0x1320_00a1, 0x1b38_10de, &[0x1f; 6], [30, 30, 3840, 0]),
+        (0x1370_00a1, 0x1c82_10de, &[0x07; 2], [6, 6, 768, 0]),
+        (0x1400_00a1, 0x1db5_10de, &[0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f], [80, 40, 5120, 640]),
+    ];
+    let got = CHIPS.map(|(boot0, pci_id, masks, _)| {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        let mut tpc_masks = [0; 8];
+        tpc_masks[..masks.len()].copy_from_slice(masks);
+        facts.gr_fs = Some(GrFloorsweeping {
+            gpc_mask: (1 << masks.len()) - 1,
+            tpc_masks,
+        });
+        facts.gv100_gr_static_info_loaded = true;
+
+        let mut params = [0; 32];
+        params[0] = 4;
+        params[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut entries = [0u8; 32];
+        for (i, index) in [8, 9, 0x1d, 0x23].into_iter().enumerate() {
+            entries[8 * i] = index;
+        }
+        let engine = &mut super::channel::NoEngine;
+        let handles = [owner, subdevice];
+        let rc = capability_control(
+            &mut node,
+            engine,
+            &call,
+            handles,
+            CMD_GR_INFO,
+            &mut params,
+            &mut entries,
+        );
+        assert_eq!(rc, 0, "{boot0:#x}");
+        [0, 1, 2, 3].map(|i| word(&entries, 8 * i + 4))
+    });
+    assert_eq!(got, CHIPS.map(|(.., expected)| expected));
+}
+
 #[test]
 fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     use crate::rmapi::gpu::{
