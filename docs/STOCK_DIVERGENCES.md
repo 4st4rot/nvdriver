@@ -1190,18 +1190,24 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-103`).
 - **Status:** open.
 
-### SD-117: GP102, GP106, GP107 and GP108 list the GV100 classes for the ECC counters
+### SD-117: GM107, GP102, GP106, GP107 and GP108 list some classes that their stock list does not have
 - **Stock:** lists `0xa0e0` and `0xa0e1` on these chips, and `0xc0e1` on GP102 too (`_nv030504rm`, `_nv030505rm`,
-  `_nv030506rm`). `0xc3e0` and `0xc3e1` are only in the tables of later chips.
-- **nvdriver:** lists `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leaves out `0xc0e1`. All other
-  classes in the list are those of stock. GP104 has the stock list, also for these classes.
+  `_nv030506rm`). `0xc3e0` and `0xc3e1` are only in the tables of later chips. GM107 has none of these five
+  (`_nv030499rm`). It lists the channel classes `0xa06f` and `0xa16f`, and with a display `0x9470`, `0x9471`, `0x947d`,
+  `0x917a`, `0x917b`, `0x917e` and `0x927c`.
+- **nvdriver:** the four Pascal chips list `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leave out
+  `0xc0e1`. All other classes in the list are those of stock. GP104 has the stock list, also for these classes. GM107
+  lists `0xc3e0` and `0xc3e1` too, `0xb06f` as the only channel class, and of the display classes only `0x73`.
 - **Why:** NVML picks its ECC code from the class list and takes the first of `0xc3e0`/`0xc3e1`, `0xc0e0`/`0xc0e1` and
   `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair.
+  After these NVML takes `0x90e0`/`0x90e1`, which stock GM107 has; ours accepts them, but not their counter controls.
+  CUDA takes the channel class from the list, and our allocator has no `0xa06f` or `0xa16f`. The display classes would
+  be accepted without display hardware behind them.
 - **Stock's likely reason:** not applicable: its allocator has the classes that it lists.
-- **Suspect it when:** a client that knows only the Pascal ECC classes finds none on these chips, or ECC counters on
-  GP104 are missing where another GP10x shows them.
-- **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`listed_ecc_class`).
-- **Status:** open, until the allocator has the Pascal classes.
+- **Suspect it when:** a client that knows only the Pascal ECC classes finds none on these chips, ECC counters on GP104
+  are missing where another GP10x shows them, or a client finds no display or no known channel class on a GM107.
+- **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`listed_ecc_class`, `map_class_for_arch`).
+- **Status:** open, until the allocator has the stock classes.
 
 ## Failed teardown
 

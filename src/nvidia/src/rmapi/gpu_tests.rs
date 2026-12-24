@@ -3410,8 +3410,7 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
     const LIST: u64 = 0x2000;
 
     type Lists = &'static [(u32, &'static [u32])];
-    // Types 0x22, 0x26 and 0x27 of GM107 are left out: there `class_db` itself (0x800292 too)
-    // does not hold the stock classes.
+    // Type 0x27 of GM107 is left out: `class_db` has another channel class there (SD-117).
     let gm107: Lists = &[
         (0x1, &[0x902d, 0xa140, 0xb097, 0xb0c0]),
         (0x2, &[]),
@@ -3421,6 +3420,8 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
         (0x13, &[0xa0b0]),
         (0x1b, &[0xc0b7]),
         (0x1c, &[]),
+        (0x22, &[0x9072, 0x9074, 0x40, 0x7d, 0x5080]),
+        (0x26, &[0x95a1]),
         (0x29, &[0x85b6]),
         (0x40, &[0xb0b5]),
         (0x41, &[]),
@@ -3549,8 +3550,6 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
                 let short = query(engine, 1, LIST);
                 assert_eq!(short, (0x3a, 1, std::vec![list[0]]), "{at}");
             }
-            // `class_db` also gives graphics the Volta class 0xc365 on GM107.
-            list.retain(|&class| boot != 0x1170_00a2 || class != 0xc365);
             assert_eq!(list, classes, "{at}");
             if count != 0 && engine < 0x27 {
                 present.push(engine);
