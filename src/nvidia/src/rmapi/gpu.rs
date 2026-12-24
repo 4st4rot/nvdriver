@@ -216,7 +216,8 @@ pub const CMD_CLASS_LIST: u32 = 0x80_0292;
 pub const CMD_HOST_CAPS: u32 = 0x80_1402;
 pub const CMD_PCIE_GPU_ATOMICS: u32 = 0x2080_182a;
 pub const CMD_RC_GET_WATCHDOG_INFO: u32 = 0x2080_2209;
-pub const CMD_RC_GET_WATCHDOG_TIMEOUT: u32 = 0x2080_2205;
+pub const CMD_RC_GET_ERROR_COUNT: u32 = 0x2080_2205;
+pub const CMD_RC_GET_ERROR_V2: u32 = 0x2080_2213;
 pub const CMD_RC_RESET_COUNTER: u32 = 0x2080_2207;
 pub const CMD_RC_DISABLE_WATCHDOG: u32 = 0x2080_220a;
 pub const CMD_RC_ENABLE_WATCHDOG: u32 = 0x2080_220b;
@@ -431,7 +432,8 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_HOST_CAPS,
     CMD_PCIE_GPU_ATOMICS,
     CMD_RC_GET_WATCHDOG_INFO,
-    CMD_RC_GET_WATCHDOG_TIMEOUT,
+    CMD_RC_GET_ERROR_COUNT,
+    CMD_RC_GET_ERROR_V2,
     CMD_RC_RESET_COUNTER,
     CMD_RC_DISABLE_WATCHDOG,
     CMD_RC_ENABLE_WATCHDOG,
@@ -682,7 +684,6 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext2::CMD_INTERNAL_B_0B01,
     ctrl_ext2::CMD_INTERNAL_B_0B08,
     ctrl_ext2::CMD_FB_1353,
-    ctrl_ext2::CMD_RC_2213,
     ctrl_ext2::CMD_FLA_270E,
     ctrl_ext2::CMD_LPWR_2802,
     ctrl_ext2::CMD_CE_2A06,
@@ -15049,12 +15050,29 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
-            // `_nv058613rm` (`0x20802205`, 4 bytes): returns RC recovery enabled flag (1 on Linux RM).
-            CMD_RC_GET_WATCHDOG_TIMEOUT => {
+            // On a GPU with GSP-RM the list is GSP-RM's. A read that gets here was not sent to it, so the list is
+            // not known: an error, never an empty list.
+            CMD_RC_GET_ERROR_COUNT | CMD_RC_GET_ERROR_V2 if gpu.uses_gsp_rm() => {
+                status::INVALID_STATE
+            }
+            // `_nv058613rm` (4 bytes): `errorCount`, the number of RC errors RM has in its error list.
+            // nvdriver prints an Xid and keeps no such list, so it answers 0, as stock does before the
+            // first error (stock divergence SD-118).
+            CMD_RC_GET_ERROR_COUNT => {
                 if params.len() < 4 {
                     return NvStatus(0x3a);
                 }
-                put(params, 0, 1);
+                crate::le::idx::put_u32(params, 0, 0);
+                status::OK
+            }
+            // `_nv058614rm` -> `_nv042157rm` (0x2008 bytes: `whichBuffer`, `outputRecordSize`,
+            // `recordBuffer`): no record behind `whichBuffer` is OK with `outputRecordSize` 0, and
+            // `recordBuffer` is not written.
+            CMD_RC_GET_ERROR_V2 => {
+                if params.len() < 8 {
+                    return NvStatus(0x3a);
+                }
+                crate::le::idx::put_u32(params, 4, 0);
                 status::OK
             }
             // `_nv022214rm` (`0x00800287`, 4 bytes): validates 0 (enable) or 1 (disable), else 0x1f.

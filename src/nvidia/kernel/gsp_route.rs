@@ -2647,6 +2647,19 @@ fn info_v2(
     r
 }
 
+/// Whether MIG is on now: GSP-RM's `NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE` is ENABLED or DISABLE_PENDING (off only
+/// after the next GPU reset). Without an answer it counts as off.
+fn mig_is_on(g: &mut Ga10xGpu) -> bool {
+    let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
+    let v2 = scratch(gsp_param_size(0x2080_0102));
+    if v2.len() < 12 {
+        return false;
+    }
+    wr(v2, 0, 1);
+    wr(v2, 4, 0x2a);
+    info_v2(g, 0x2080, client, subdevice, 0x2080_0102, v2) == Ok(0) && matches!(rd(v2, 8), 1 | 4)
+}
+
 /// Executes `0x2080_0170` (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`), serving from `g.rm_ctrl_cache`
 /// when warm and filtering/caching only after a complete copyback (`Ok((0, true))`).
 #[inline(never)]
@@ -2668,7 +2681,7 @@ fn gpu_engines_v2_cached(
     Ok(st)
 }
 
-/// Host-side `KernelWatchdog` controls (`0x2080_2205`, `0x2080_2209..=0x2080_220c`, `0x2080_2210`):
+/// Host-side `KernelWatchdog` controls (`0x2080_2209..=0x2080_220c`, `0x2080_2210`):
 /// handled 100% by CPU-RM `ControlNode`, never forwarded to GSP-RM or `gsp_bringup`.
 pub(crate) fn is_host_watchdog_control(cmd: u32) -> bool {
     nv_rs_core::rmapi::providers::kernel_rc::is_host_watchdog_control(cmd)
@@ -3355,6 +3368,14 @@ pub(crate) fn pre(
             0,
         );
         return Some(0);
+    }
+    if nv_rs_core::rmapi::providers::kernel_rc::is_error_info_control(cmd) {
+        // SAFETY: a capability query of the current task, with no arguments.
+        let admin = kernel_caller || unsafe { nv_rs_os_capable_admin() };
+        if node.refuses_rc_error_info(admin, client, cmd, || mig_is_on(g)) {
+            wr(top, 28, ST_INSUFFICIENT_PERMISSIONS);
+            return Some(0);
+        }
     }
     // GSP-RM refuses these two with 0x40; in stock the CPU-RM answers them (no ROUTE_TO_PHYSICAL).
     if m.class == nv_rs_core::rmapi::gpu::CLASS_CONFIDENTIAL_COMPUTE {
@@ -4487,8 +4508,12 @@ pub(crate) fn pre(
         }
     }
     // The info lists whose entries are completed below require a reply so the request's data fields
-    // cannot be returned as GSP-RM's answer (as `info_v2`).
-    if matches!(r, Ok((0, false))) && matches!(cmd, 0x2080_1823 | 0x2080_0102) {
+    // cannot be returned as GSP-RM's answer (as `info_v2`). A read of the RC error list without its data
+    // is no refusal of GSP-RM either.
+    if matches!(r, Ok((0, false)))
+        && (matches!(cmd, 0x2080_1823 | 0x2080_0102)
+            || nv_rs_core::rmapi::providers::kernel_rc::is_error_info_control(cmd))
+    {
         reconcile_cuda_limit(cuda_limit_rollback, r);
         wr(top, 28, ST_INVALID_STATE);
         return Some(0);
@@ -4522,6 +4547,12 @@ pub(crate) fn pre(
         }
         None => {
             reconcile_cuda_limit(cuda_limit_rollback, r);
+            // Only GSP-RM knows its RC error list: no native answer for a refused or an unsent read.
+            if nv_rs_core::rmapi::providers::kernel_rc::is_error_info_control(cmd) {
+                let st = if r.is_ok() { ST_NOT_SUPPORTED } else { ST_INVALID_STATE };
+                wr(top, 28, st);
+                return Some(0);
+            }
             return None;
         }
     };
@@ -15360,7 +15391,6 @@ mod tests {
     #[test]
     fn host_watchdog_controls_match_expected_commands() {
         for cmd in [
-            0x2080_2205,
             0x2080_2209,
             0x2080_220a,
             0x2080_220b,
@@ -15369,7 +15399,15 @@ mod tests {
         ] {
             assert!(is_host_watchdog_control(cmd), "{cmd:#x}");
         }
-        for cmd in [0x2080_2204, 0x2080_2206, 0x2080_2208, 0x2080_220d, 0x2080_0130] {
+        for cmd in [
+            0x2080_2204,
+            0x2080_2205,
+            0x2080_2206,
+            0x2080_2208,
+            0x2080_220d,
+            0x2080_2213,
+            0x2080_0130,
+        ] {
             assert!(!is_host_watchdog_control(cmd), "{cmd:#x}");
         }
     }
@@ -21414,6 +21452,183 @@ mod tests {
                 for (client, _) in clients {
                     drop_client(gpu, client);
                 }
+            });
+        });
+    }
+
+    /// The RC error list of a GSP-RM GPU is GSP-RM's: its answer reaches the caller, and a user who is not an
+    /// administrator is refused without a request (`_nv058613rm`, `_nv058614rm`).
+    #[test]
+    fn rc_error_list_is_read_from_gsp_rm_by_administrators() {
+        let gpu = 0x580c_a004u32;
+        // the host stub of `nv_rs_os_capable_admin` says no, so the kernel's own client is the privileged one
+        let user = (0xc1e5_8021u32, 0x580c_0021u64);
+        let kernel = (0xc1e5_8022u32, KERNEL_MODESET_OWNER);
+        let (dev, subdev) = (0x0080_8001u32, 0x2080_8001u32);
+        let mut record = std::vec![0u8; 0x2008];
+        wr(&mut record, 4, 0x40);
+        wr(&mut record, 8, 0x1234_5678);
+        let replies = [
+            control_reply(0x2080_2205, 0, &3u32.to_le_bytes()),
+            control_reply(0x2080_2213, 0, &record),
+        ];
+        let replies = replies
+            .each_ref()
+            .map(|reply| (fw::function::GSP_RM_CONTROL, &reply[..]));
+        let mut node = Node::new();
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for (client, owner) in [user, kernel] {
+                    for (parent, object, class) in
+                        [(0, client, 0), (client, dev, 0x0080), (dev, subdev, 0x2080)]
+                    {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            ..EMPTY
+                        }));
+                    }
+                }
+                for (cmd, len) in [(0x2080_2205, 4), (0x2080_2213, 0x2008)] {
+                    let mut params = std::vec![0xaau8; len];
+                    let r = control_through_pre(&mut node, user, subdev, cmd, &mut params, &mut []);
+                    assert_eq!(r, (Some(0), ST_INSUFFICIENT_PERMISSIONS), "{cmd:#x}");
+                    assert!(params.iter().all(|b| *b == 0xaa), "{cmd:#x}");
+                }
+                let mut count = [0u8; 4];
+                let r =
+                    control_through_pre(&mut node, kernel, subdev, 0x2080_2205, &mut count, &mut []);
+                assert_eq!((r, rd(&count, 0)), ((Some(0), 0), 3));
+                let mut got = std::vec![0u8; 0x2008];
+                let r =
+                    control_through_pre(&mut node, kernel, subdev, 0x2080_2213, &mut got, &mut []);
+                assert_eq!(r, (Some(0), 0));
+                assert!(got == record);
+                for (client, _) in [user, kernel] {
+                    drop_client(gpu, client);
+                }
+            });
+        });
+    }
+
+    /// GSP-RM's refusal of an RC error list read reaches the caller. A read that could not be sent and an OK without
+    /// the list are errors. None of them gets nvdriver's own empty list.
+    #[test]
+    fn rc_error_list_has_no_native_answer_on_a_gsp_rm_gpu() {
+        let gpu = 0x580c_a005u32;
+        let (client, subdev) = (0xc1e5_8031u32, 0x2080_8001u32);
+        let ask = |gsp: &mut crate::ga10x_gsp::Ga10xGsp, expected: u32| {
+            let mut node = Node::new();
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
+                }
+                for (cmd, len) in [(0x2080_2205, 4), (0x2080_2213, 0x2008)] {
+                    let mut params = std::vec![0xaau8; len];
+                    let who = (client, KERNEL_MODESET_OWNER);
+                    let r = control_through_pre(&mut node, who, subdev, cmd, &mut params, &mut []);
+                    assert_eq!(r, (Some(0), expected), "{cmd:#x}");
+                    assert!(params.iter().all(|b| *b == 0xaa), "{cmd:#x}");
+                }
+                drop_client(gpu, client);
+            });
+        };
+        let refused = [(0x2080_2205, 4), (0x2080_2213, 0x2008)]
+            .map(|(cmd, len)| control_reply(cmd, ST_NOT_SUPPORTED, &std::vec![0x77u8; len]));
+        let replies = refused.each_ref().map(|r| (fw::function::GSP_RM_CONTROL, &r[..]));
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| ask(gsp, ST_NOT_SUPPORTED));
+        let short = [0x2080_2205, 0x2080_2213].map(|cmd| control_reply(cmd, 0, &[]));
+        let replies = short.each_ref().map(|r| (fw::function::GSP_RM_CONTROL, &r[..]));
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| ask(gsp, ST_INVALID_STATE));
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| ask(gsp, ST_INVALID_STATE));
+    }
+
+    /// The MIG monitor capability opens the RC error list only while GSP-RM says that MIG is on
+    /// (`krcSubdeviceCtrlGetErrorInfoCheckPermissions`).
+    #[test]
+    fn rc_error_list_is_open_to_a_mig_monitor_only_with_mig_on() {
+        use nv_rs_core::rmapi::{channel::NoEngine, client::UserWrites, memory::NoOs, node::Call};
+        const GPU_INFO: u32 = 0x2080_0102;
+        const RC_COUNT: u32 = 0x2080_2205;
+        let gpu = 0x580c_a006u32;
+        let (client, owner, subdev) = (0xc1e5_8041u32, 0x580c_0041u64, 0x2080_8001u32);
+        // the MIG mode in GSP-RM's reply (none: GSP-RM refuses the question), and whether the monitor may read
+        let modes = [(Some(2u32), false), (Some(3), false), (None, false), (Some(1), true), (Some(4), true)];
+        let mut replies = std::vec::Vec::new();
+        for (mode, open) in modes {
+            let mut info = std::vec![0u8; gsp_param_size(GPU_INFO)];
+            wr(&mut info, 0, 1);
+            wr(&mut info, 4, 0x2a);
+            wr(&mut info, 8, mode.unwrap_or(0));
+            let st = if mode.is_some() { 0 } else { ST_INVALID_ARGUMENT };
+            replies.push(control_reply(GPU_INFO, st, &info));
+            if open {
+                replies.push(control_reply(RC_COUNT, 0, &3u32.to_le_bytes()));
+            }
+        }
+        let replies: std::vec::Vec<_> =
+            replies.iter().map(|r| (fw::function::GSP_RM_CONTROL, &r[..])).collect();
+        let mut node = Node::new();
+        // `NoOs` has no capability files, so only an administrator can open the monitor session
+        let call = Call {
+            caller: nv_rs_core::rmapi::server::Caller {
+                owner,
+                pid: 1,
+                admin: true,
+                gpu_access: u32::MAX,
+                pinned: false,
+            },
+            escape: 0x2b,
+            control_node: true,
+        };
+        for (object, class, params) in [(client, 0x0041u32, &mut [][..]), (0xc640_0001, 0xc640, &mut [0u8; 8])] {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, if object == client { 0 } else { client });
+            wr(&mut top, 8, object);
+            wr(&mut top, 12, class);
+            wr(&mut top, 16, if params.is_empty() { 0 } else { 0x1000 });
+            wr(&mut top, 24, params.len() as u32);
+            let mut writes = UserWrites::default();
+            let r = node.execute_full(
+                &mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes,
+            );
+            assert_eq!((r, rd(&top, 40)), (0, 0), "{class:#x}");
+        }
+        assert!(node.classes.client_has_smc_monitor(client));
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
+                }
+                for (mode, open) in modes {
+                    let mut count = [0xaau8; 4];
+                    let who = (client, owner);
+                    let r = control_through_pre(&mut node, who, subdev, RC_COUNT, &mut count, &mut []);
+                    let expected = if open { (0, 3) } else { (ST_INSUFFICIENT_PERMISSIONS, 0xaaaa_aaaa) };
+                    assert_eq!((r, rd(&count, 0)), ((Some(0), expected.0), expected.1), "{mode:?}");
+                }
+                drop_client(gpu, client);
             });
         });
     }

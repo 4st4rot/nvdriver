@@ -1957,10 +1957,24 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     );
     assert_eq!(word(&cmode, 0), 1);
 
-    // 8. CMD_RC_GET_WATCHDOG_TIMEOUT (0x20802205, _nv058613rm): RC recovery enabled (1).
-    let mut rc_to = std::vec![0u8; 4];
-    assert_eq!(ctrl(&mut node, CMD_RC_GET_WATCHDOG_TIMEOUT, &mut rc_to), 0);
-    assert_eq!(word(&rc_to, 0), 1);
+    // 8. The RC error list (0x20802205 count, 0x20802213 one record). 580.178.04 run offline on GM107, GP102 and
+    //    GV100: OK and 0; OK with outputRecordSize 0 for buffer 0 and for buffer 1. Its reader (_nv042157rm) does
+    //    not look at the index when the list is empty, so the last index gets the same.
+    let mut count = std::vec![0xaau8; 4];
+    assert_eq!(ctrl(&mut node, 0x2080_2205, &mut count), 0);
+    assert_eq!(count, [0; 4]);
+    for buffer in [0u32, 1, u32::MAX] {
+        let mut record = std::vec![0xaau8; 0x2008];
+        record[..4].copy_from_slice(&buffer.to_le_bytes());
+        assert_eq!(ctrl(&mut node, 0x2080_2213, &mut record), 0);
+        assert_eq!((word(&record, 0), word(&record, 4)), (buffer, 0));
+        assert!(record[8..].iter().all(|b| *b == 0xaa));
+    }
+    for cmd in [0x2080_2205, 0x2080_2213] {
+        let mut short = std::vec![0xaau8; 3];
+        assert_eq!(ctrl(&mut node, cmd, &mut short), status::INVALID_ARGUMENT.0);
+        assert_eq!(short, [0xaa; 3]);
+    }
 
     // 9. CMD_RC_DISABLE_WATCHDOG (0x2080220a) / CMD_RC_ENABLE_WATCHDOG (0x2080220b) /
     //    CMD_RC_RESET_COUNTER (0x20802207).
@@ -27176,6 +27190,15 @@ mod pr10_tests {
             0
         );
         assert!(node.classes.client_has_smc_monitor(cl_user));
+        // with MIG on, the monitor capability lets a user read the RC error list
+        assert!(!node.refuses_rc_error_info(false, cl_user, 0x2080_2205, || true));
+        assert!(node.refuses_rc_error_info(false, cl_user, 0x2080_2205, || false));
+        assert!(node.refuses_rc_error_info(false, cl_user ^ 1, 0x2080_2205, || true));
+        // the legacy GSP-RM route does not know the MIG state
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        top[8..12].copy_from_slice(&0x2080_2205u32.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&user, 0x2a, &top));
         assert!(!node.classes.client_has_smc_config(cl_user));
         assert_eq!(os.acquired_caps.len(), 1);
         assert_eq!(os.acquired_caps[0].0, memory::CAP_MINOR_MIG_MONITOR);
