@@ -5068,18 +5068,6 @@ fn nvml_complete_parity_controls() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(part[0..4].try_into().unwrap()), 0x1db5);
-    let dev_id = (0x1db5u32 << 16) | 0x10de;
-    let mut objv = [b'E', b'C', b'C', 0, 0];
-    assert_eq!(
-        nvml_ctrl::gpu_inforom_object_version(&mut objv, dev_id),
-        status::OK
-    );
-    assert_eq!((objv[3], objv[4]), (5, 0));
-    let mut pwrv = [b'P', b'W', b'R', 0, 0];
-    assert_eq!(
-        nvml_ctrl::gpu_inforom_object_version(&mut pwrv, dev_id),
-        status::OBJECT_NOT_FOUND
-    );
     // Captured stock 595.104.02 answers on GA104 (0x2484) / TU104GL (0x1eb1):
     // OBD per board, PWR/CFG/EEN/PBL OK+0.0; the ECC tag was not queried in the
     // captures and keeps its prior answer; unknown tags still OBJECT_NOT_FOUND.
@@ -16652,8 +16640,8 @@ fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
 /// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
 /// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
 /// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. GV100 and the
-/// other Pascal boards run the same stock handlers: they answer like the P100 with a file system
-/// and as before without one.
+/// other Pascal boards run the same stock handlers: they answer like the P100 with a file system,
+/// and refuse all three queries without one.
 #[test]
 fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged() {
     let answers = |sub: &mut Gp100Subdevice| {
@@ -16688,8 +16676,7 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
     assert_eq!(before.2, status::NOT_SUPPORTED.0);
     assert_eq!(
         object(&mut with(None), b"ECC"),
-        (status::OK.0, 5, 0),
-        "master's table"
+        (status::NOT_SUPPORTED.0, 0, 0)
     );
 
     let mut p100 = with(Some(gp100_test_inforom()));
@@ -16735,27 +16722,16 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
     for inforom in [gp100_test_inforom(), partial] {
         assert_eq!(v100(Some(inforom)), answers(&mut with(Some(inforom))));
     }
-    // A V100 whose flash holds no file system keeps the answers it had.
+    // A V100 whose flash holds no file system refuses the three queries.
     let (rc, board, rc_image, image, objects) = v100(None);
     assert_eq!(
         (rc, rc_image),
         (status::NOT_SUPPORTED.0, status::NOT_SUPPORTED.0)
     );
     assert!(board.iter().chain(image.iter()).all(|&b| b == 0));
-    let ok = |tag: &[u8; 3], major, minor| {
-        let reply = std::vec![tag[0], tag[1], tag[2], major, minor];
-        (status::OK.0, reply)
-    };
-    assert_eq!(
-        objects,
-        [
-            ok(b"OBD", 1, 1),
-            ok(b"ECC", 5, 0),
-            ok(b"EEN", 1, 0),
-            ok(b"PBL", 3, 0),
-            (status::OBJECT_NOT_FOUND.0, b"PWR\0\0".to_vec()),
-        ]
-    );
+    let refused = [b"OBD\0\0", b"ECC\0\0", b"EEN\0\0", b"PBL\0\0", b"PWR\0\0"]
+        .map(|unchanged| (status::NOT_SUPPORTED.0, unchanged.to_vec()));
+    assert_eq!(objects, refused);
 
     // Every Pascal board answers from a file system that its `RI` record located, and as before
     // without one. Maxwell keeps its answers even with one in its facts.
@@ -16774,6 +16750,50 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
             before
         };
         assert_eq!(answers(&mut other), expected, "{pci:#x}");
+    }
+}
+
+/// `0x2080014b` with and without an InfoROM. Expected replies: stock 580.178.04 `_nv057819rm`
+/// executed offline on GM107, GP102 and GV100: 0x56 and an unchanged buffer without an InfoROM; with
+/// `OBD` 1.1, `ECC` 4.1 and `EEN` 1.0 in its list of objects, those versions, and 0x57 for `PBL`.
+#[test]
+fn inforom_object_versions_need_an_inforom_on_maxwell_pascal_and_volta() {
+    let ask = |sub: &mut Gp100Subdevice, tag: &[u8; 3]| {
+        let mut params = std::vec![tag[0], tag[1], tag[2], 0xaa, 0xaa];
+        let rc = sub.control(CMD_GPU_GET_INFOROM_OBJECT_VERSION, &mut params);
+        (rc, params[3], params[4])
+    };
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        for tag in [b"OBD", b"ECC", b"EEN", b"PBL", b"PWR", b"CFG", b"ZZZ"] {
+            let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+            assert_eq!(ask(&mut sub, tag), (0x56, 0xaa, 0xaa), "{pci:#x} {tag:?}");
+        }
+        // nvdriver reads no InfoROM file system on Maxwell (stock divergence SD-104).
+        if boot0 == 0x1170_00a2 {
+            continue;
+        }
+        for (tag, reply) in [
+            (b"OBD", (0, 1, 1)),
+            (b"ECC", (0, 4, 1)),
+            (b"EEN", (0, 1, 0)),
+            (b"PBL", (0x57, 0xaa, 0xaa)),
+        ] {
+            let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+            sub.facts().gp100_inforom = Some(gp100_test_inforom());
+            assert_eq!(ask(&mut sub, tag), reply, "{pci:#x} {tag:?}");
+        }
+    }
+    // Boards with GSP-RM keep the answers recorded under stock.
+    for (boot0, pci, obd) in [
+        (0x1620_00a1, 0x1e30_10de, (0, 1, 1)),
+        (0x1740_00a1, 0x2484_10de, (0, 2, 0)),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(ask(&mut sub, b"OBD"), obd, "{pci:#x}");
     }
 }
 

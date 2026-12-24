@@ -1725,6 +1725,8 @@ a new entry starts at SD-26.
   different offsets, `PBL` takes the good one with the higher sequence byte at each point where the block before it
   ended; `IMG` and `OBD` take the one whose offset had its first good block later in flash. A newer block for the same
   offset replaces that block, but keeps its place in this order.
+  `0x2080014b` answers `NOT_SUPPORTED` until an activation has read this file system. On a Maxwell board none does,
+  so the answer stays `NOT_SUPPORTED`, also where stock finds an InfoROM and gives the version.
   `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
   missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks that
   header bytes 9 to 15 are zero and the checksum (waived by state bit 3), but not every header field that stock checks.
@@ -1753,7 +1755,8 @@ a new entry starts at SD-26.
   `770dbf`, 0x56). Its sweep takes only sectors without a block of state bit 2 clear (`76eef0`, `770bdd`) and moves only
   blocks with that bit set (`76f29f`, `770c04`). The update goes by object and the sweep by block; no object seen mixes
   current blocks with and without the bit.
-- **Suspect it when:** `nvidia-smi -q` shows no serial number or image version on a board where stock shows them, shows
+- **Suspect it when:** `nvidia-smi -q` shows no serial number or image version, or N/A for "OEM Object" or "ECC
+  Object", on a board where stock shows them, shows
   another image's data, or shows N/A for the image version or a version for an object where stock reports an error, or
   the retired pages of a GV100 stay unknown until the next activation after one failed read, or with
   `runtime_engines=0`, or the retired pages differ from stock's on a flash where two current `PBL` blocks overlap

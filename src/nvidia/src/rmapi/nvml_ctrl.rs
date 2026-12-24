@@ -1506,7 +1506,7 @@ pub fn gpu_inforom_image_version(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080014b `_nv057819rm` -> `_nv037095rm` (`NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION`,
-/// 5 bytes: `[type0, type1, type2, major, minor]`).
+/// 5 bytes: `[type0, type1, type2, major, minor]`), for GPUs with GSP-RM.
 ///
 /// `pci_device_id` selects board-captured stock answers. GA104 (GeForce RTX 3070,
 /// `0x2484`) and TU104GL (Quadro RTX 4000, `0x1eb1`) were recorded against stock
@@ -1605,8 +1605,9 @@ pub fn gp100_inforom_image_version(
     status::OK
 }
 
-/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB or GV100:
-/// the version in the object header in the flash file system. nvidia-smi's "OEM Object" is the
+/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a GPU without GSP-RM: NOT_SUPPORTED
+/// when no flash file system was read, as stock answers without an InfoROM (`_nv057819rm`), else the
+/// version in the object header there. nvidia-smi's "OEM Object" is the
 /// OBD answer, "ECC Object" the ECC one. An object the InfoROM does not hold (stock prints
 /// "Power Management Object" N/A on these cards) answers `OBJECT_NOT_FOUND`, which
 /// nvidia-smi shows as N/A.
@@ -1618,8 +1619,11 @@ pub fn gp100_inforom_object_version(
     if params.len() < 5 {
         return status::INVALID_PARAM_STRUCT;
     }
+    let Some(inforom) = inforom else {
+        return status::NOT_SUPPORTED;
+    };
     let tag = [params[0], params[1], params[2]];
-    match inforom.and_then(|ir| ir.object_version(&tag)) {
+    match inforom.object_version(&tag) {
         Some((version, subversion)) => {
             params[3] = version;
             params[4] = subversion;

@@ -13676,11 +13676,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // Pascal and GV100: board info, InfoROM image and object versions from the InfoROM
             // flash file system [O], which the flat-object scan below does not read. Other chips,
-            // and a board whose file system was not found, keep the answers below.
+            // and a board whose file system was not found, keep the answers below; an object version
+            // has no other source, so that query is refused there.
             CMD_GPU_GET_OEM_BOARD_INFO if gpu.flash_inforom().is_some() => {
                 crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.flash_inforom(), params)
             }
-            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.flash_inforom().is_some() => {
+            CMD_GPU_GET_INFOROM_OBJECT_VERSION if !gpu.uses_gsp_rm() => {
                 crate::rmapi::nvml_ctrl::gp100_inforom_object_version(gpu.flash_inforom(), params)
             }
             CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.flash_inforom().is_some() => {
