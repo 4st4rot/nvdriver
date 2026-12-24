@@ -8941,6 +8941,33 @@ fn populate_inforom_from_prom_feeds_oem_board_info_control() {
     assert_eq!(&oem_prom[0x44..0x51], b"699-2G503-020");
 }
 
+/// `0x2080a081` has the active clock event reasons at `+0x4c`, where NVML 580.178.04 reads them
+/// (`0xd9a70`): bit 0 for SW Power Cap, bit 1 for SW Thermal Slowdown. A stock recording of a Tesla
+/// P100 (dcr000, #1169) has bit 0 there.
+#[test]
+fn clock_event_reasons_are_those_of_the_runtime_worker() {
+    use crate::gpu::thermal_power::{CLOCK_REASON_SW_POWER_CAP, CLOCK_REASON_SW_THERMAL};
+    assert_eq!((CLOCK_REASON_SW_POWER_CAP, CLOCK_REASON_SW_THERMAL), (1, 2));
+    let reply = |reasons| {
+        let mut params = std::vec![0u8; 1872];
+        params[0xc] = 0x3f;
+        subdevice_control_with(
+            0x1400_00a1,
+            0x1db5,
+            |facts| facts.clock_reasons = reasons,
+            CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS,
+            params,
+        )
+    };
+    let (st, idle) = reply(0);
+    assert_eq!((st, word(&idle, 0xc), word(&idle, 0x4c)), (0, 0x3f, 0));
+    for reasons in 1..4 {
+        let mut expected = idle.clone();
+        expected[0x4c] = reasons as u8;
+        assert_eq!(reply(reasons), (0, expected));
+    }
+}
+
 /// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation
 /// parsed, in stock `_nv057676rm`'s layout. The expected bytes are the stock Tesla P40
 /// capture of 580.196.11 (spamferkel, PR #1771 comment 7834856768), rendered there as the

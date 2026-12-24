@@ -3492,9 +3492,10 @@ pub fn perf_current_clocks_throttle_reasons(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080a081 `_nv058499rm` (`NV2080_CTRL_CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS`,
-/// 1872 bytes): GV100 throttle reason counters (all 0 us).
+/// 1872 bytes): the active reasons (`GpuFacts::clock_reasons`) and GV100 counters (all 0: stock
+/// divergence SD-136).
 #[inline(never)]
-pub fn perf_clocks_throttle_reasons_counters(params: &mut [u8]) -> NvStatus {
+pub fn perf_clocks_throttle_reasons_counters(active: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 1872 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3507,6 +3508,7 @@ pub fn perf_clocks_throttle_reasons_counters(params: &mut [u8]) -> NvStatus {
     put(params, 0x0c, mask);
     put(params, 0x10, 0x1000_0000); // non-zero timestamp_lo
     put(params, 0x14, 0x0000_0001); // timestamp_hi
+    put(params, 0x4c, active);
     status::OK
 }
 

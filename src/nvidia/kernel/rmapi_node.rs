@@ -880,15 +880,18 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-static LIVE_PSTATE_LOW_POWER_GPU_IDS: [nv_rs_core::gpu::telemetry_validity::GpuSlotKey; 32] =
+static LIVE_CLOCK_STATE_GPU_IDS: [nv_rs_core::gpu::telemetry_validity::GpuSlotKey; 32] =
     [const { nv_rs_core::gpu::telemetry_validity::GpuSlotKey::empty() }; 32];
 
 #[cfg(not(nv_rs_edu_guest))]
-static LIVE_PSTATE_LOW_POWER_VALUES: [core::sync::atomic::AtomicBool; 32] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; 32];
+static LIVE_CLOCK_STATE_VALUES: [core::sync::atomic::AtomicU32; 32] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
+/// In `LIVE_CLOCK_STATE_VALUES`, next to the `CLOCK_REASON_*` bits: the P8 low-power state.
+#[cfg(not(nv_rs_edu_guest))]
+const LIVE_CLOCK_STATE_LOW_POWER: u32 = 1 << 31;
 
 #[cfg(not(nv_rs_edu_guest))]
-static LIVE_PSTATE_LOW_POWER_DIRTY: core::sync::atomic::AtomicBool =
+static LIVE_CLOCK_STATE_DIRTY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1209,36 +1212,40 @@ pub(crate) mod live_fan {
     }
 }
 
-/// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state
-/// without blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the
-/// runtime worker to service a GR reset).
+/// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state, and
+/// why the worker holds the GPC clock below its target (`thermal_power::CLOCK_REASON_*`), without
+/// blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the runtime
+/// worker to service a GR reset).
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn set_live_pstate_low_power(gpu_id: u32, low_power: bool) {
+pub(crate) fn set_live_clock_state(gpu_id: u32, low_power: bool, reasons: u32) {
     use core::sync::atomic::Ordering;
     if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_or_claim_gpu_slot(
-        &LIVE_PSTATE_LOW_POWER_GPU_IDS,
+        &LIVE_CLOCK_STATE_GPU_IDS,
         gpu_id,
     ) {
-        LIVE_PSTATE_LOW_POWER_VALUES[index].store(low_power, Ordering::Release);
-        LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
+        let low_power = if low_power { LIVE_CLOCK_STATE_LOW_POWER } else { 0 };
+        LIVE_CLOCK_STATE_VALUES[index].store(low_power | reasons, Ordering::Release);
+        LIVE_CLOCK_STATE_DIRTY.store(true, Ordering::Release);
     }
 }
 
-/// Applies any nonblocking runtime-worker P8 low-power state updates into `node.gpus` while the
+/// Applies any nonblocking runtime-worker clock state updates into `node.gpus` while the
 /// caller already holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-fn sync_live_pstate_low_power(node: &mut Node) {
+fn sync_live_clock_state(node: &mut Node) {
     use core::sync::atomic::Ordering;
-    if !LIVE_PSTATE_LOW_POWER_DIRTY.swap(false, Ordering::AcqRel) {
+    if !LIVE_CLOCK_STATE_DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
-    for (index, key) in LIVE_PSTATE_LOW_POWER_GPU_IDS.iter().enumerate() {
+    for (index, key) in LIVE_CLOCK_STATE_GPU_IDS.iter().enumerate() {
         let gpu_id = key.load();
         if gpu_id == u32::MAX {
             continue;
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
-            f.live_pstate_low_power = LIVE_PSTATE_LOW_POWER_VALUES[index].load(Ordering::Acquire);
+            let state = LIVE_CLOCK_STATE_VALUES[index].load(Ordering::Acquire);
+            f.live_pstate_low_power = state & LIVE_CLOCK_STATE_LOW_POWER != 0;
+            f.clock_reasons = state & !LIVE_CLOCK_STATE_LOW_POWER;
         }
     }
 }
@@ -1247,9 +1254,37 @@ fn sync_live_pstate_low_power(node: &mut Node) {
 #[cfg(not(nv_rs_edu_guest))]
 fn live_pstate_low_power_for(gpu_id: u32) -> Option<bool> {
     use core::sync::atomic::Ordering;
-    let index =
-        nv_rs_core::gpu::telemetry_validity::find_gpu_slot(&LIVE_PSTATE_LOW_POWER_GPU_IDS, gpu_id)?;
-    Some(LIVE_PSTATE_LOW_POWER_VALUES[index].load(Ordering::Acquire))
+    let index = nv_rs_core::gpu::telemetry_validity::find_gpu_slot(
+        &LIVE_CLOCK_STATE_GPU_IDS,
+        gpu_id,
+    )?;
+    let state = LIVE_CLOCK_STATE_VALUES[index].load(Ordering::Acquire);
+    Some(state & LIVE_CLOCK_STATE_LOW_POWER != 0)
+}
+
+/// The runtime worker's clock state reaches the facts of its GPU, and ends with the worker.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn live_clock_state_carries_the_reasons_next_to_the_low_power_state() {
+    use nv_rs_core::gpu::thermal_power::{CLOCK_REASON_SW_POWER_CAP, CLOCK_REASON_SW_THERMAL};
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x6b, 0x1db5, 0x1400_00a1);
+    for (low_power, reasons) in [
+        (false, CLOCK_REASON_SW_POWER_CAP | CLOCK_REASON_SW_THERMAL),
+        (true, 0),
+        (false, CLOCK_REASON_SW_THERMAL),
+        (false, 0),
+    ] {
+        set_live_clock_state(gpu_id, low_power, reasons);
+        assert_eq!(live_pstate_low_power_for(gpu_id), Some(low_power));
+        // SAFETY: the test owns the node.
+        let facts = unsafe {
+            sync_live_clock_state(&mut *test_node.node);
+            (*test_node.node).gpus.facts(gpu_id).unwrap()
+        };
+        assert_eq!((facts.live_pstate_low_power, facts.clock_reasons), (low_power, reasons));
+    }
 }
 
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (`bar1_bringup`'s
@@ -9112,7 +9147,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
-            set_live_pstate_low_power(gpu_id, false);
+            set_live_clock_state(gpu_id, false, 0);
             // Revoke user/kernel dynamic BAR1 mappings while GSP-RM is still live so
             // `DynamicBar1Hw::teardown_and_free` can re-sparsify and return all PT pages.
             (*node)
@@ -11898,7 +11933,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             refresh_invalidated_ce_states(&mut *node);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        sync_live_pstate_low_power(&mut *node);
+        sync_live_clock_state(&mut *node);
         #[cfg(not(nv_rs_edu_guest))]
         sync_live_fan_state(&mut *node);
         ptr::write(build_major, 0);

@@ -1855,6 +1855,24 @@ a new entry starts at SD-26.
 
 - **Status:** open.
 
+### SD-136: the clock event reasons come from nvdriver's own clock governor, without times
+- **Stock:** `0x2080a081` (`_nv058499rm`) asks a policy object of `Perf` (`+0x881b0`). The reply has the active reasons
+  at `+0x4c`, and times from `+0x1c` on. Which limit sets a reason, and when, was not established. A recording of a
+  Tesla P100 with no compute job has bit 0 (SW Power Cap) set; one of a Tesla V100 up to 206 W has no reason.
+- **nvdriver:** on GV100 bit 0 is set while `PowerCapGovernor` holds the GPC clock below its target, from the first
+  power reading above the limit until the cap is at the target again. After a thermal step it is also set while the
+  power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor it is set while
+  the limit is low enough to lower the clock. Bit 1 (SW Thermal Slowdown) is set while the thermal tier (75 C, 81 C)
+  is the lower cap. An idle GPU has no reason. The times stay 0. Other chips without GSP-RM have no governor here, and
+  always show no reason.
+- **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** `nvidia-smi -q -d PERFORMANCE` shows other clock event reasons than stock under the same load, or
+  `nvidia-smi dmon -s v` shows 0 for power and thermal violations while a reason is active.
+- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`PowerCapGovernor::clock_reasons`), `src/nvidia/kernel/pmu_bringup.rs`
+  (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
+- **Status:** open.
+
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
   lists of `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.

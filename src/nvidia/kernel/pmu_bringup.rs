@@ -4457,6 +4457,17 @@ fn run_runtime_engines(
                                     // enforcement (#136): closed-loop GPC NAFLL stepping with
                                     // INA3221/PMU power, or proportional open-loop GPC cap when
                                     // no sensor is present and `-pl` is below `max_tdp_mw`.
+                                    let clock_active =
+                                        tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active;
+                                    let power_capping = effective_pl_mw != 0 && clock_active;
+                                    let thermal_cap = p0_state.restore
+                                        .as_ref()
+                                        .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
+                                    let power_cap = if power_capping {
+                                        tick_aux.power_cap_gov.tick(effective_pl_mw, new_gpc, hw_power_mw)
+                                    } else {
+                                        u16::MAX
+                                    };
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
                                         let is_p8_low_power = tick_aux.idle_gov.mode()
@@ -4465,9 +4476,17 @@ fn run_runtime_engines(
                                                 st.cur_gpc_ndiv
                                                     <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
                                             });
-                                        crate::rmapi_node::set_live_pstate_low_power(
+                                        // An idle clock is not a limited one.
+                                        let reasons = if clock_active {
+                                            tick_aux.power_cap_gov
+                                                .clock_reasons(new_gpc, power_cap, thermal_cap)
+                                        } else {
+                                            0
+                                        };
+                                        crate::rmapi_node::set_live_clock_state(
                                             this_gpu_id,
                                             is_p8_low_power,
+                                            reasons,
                                         );
                                     }
                                     unsafe {
@@ -4482,15 +4501,8 @@ fn run_runtime_engines(
                                             reported_pl_mw,
                                         );
                                     }
-                                    if effective_pl_mw != 0
-                                        && tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
-                                    {
-                                        let thermal_cap = p0_state.restore
-                                            .as_ref()
-                                            .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
-                                        let pl_gpc = tick_aux.power_cap_gov
-                                            .tick(effective_pl_mw, new_gpc, hw_power_mw)
-                                            .min(thermal_cap);
+                                    if power_capping {
+                                        let pl_gpc = power_cap.min(thermal_cap);
                                         if hw_power_mw.is_some() {
                                             tick_aux.power_cap_gov.clamp_closed_loop_cap(pl_gpc);
                                         }
@@ -4826,9 +4838,10 @@ fn run_runtime_engines(
                                 }
                                 runtime_hbm_teardown(io.registers, &mut tick_aux.hbm_session);
                                 #[cfg(not(nv_rs_edu_guest))]
-                                crate::rmapi_node::set_live_pstate_low_power(
+                                crate::rmapi_node::set_live_clock_state(
                                     unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) },
                                     false,
+                                    0,
                                 );
                                 #[cfg(not(nv_rs_edu_guest))]
                                 teardown_idle_pcie_gen(
