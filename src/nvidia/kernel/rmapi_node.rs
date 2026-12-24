@@ -6324,6 +6324,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             } else {
                 None
             };
+            facts.maxwell_thermal_limits =
+                nv_rs_core::rmapi::maxwell_therm::MaxwellThermalLimits::read(
+                    facts.arch()[0],
+                    try_rd,
+                );
             refresh_live_pcie_link_caps(facts, pci);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
@@ -6504,6 +6509,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
                 facts.gp104_topology = None;
+                facts.maxwell_thermal_limits = None;
             }
             clear_live_fan_slot(facts, gpu_id);
             nv_rs_rmapi_node_unlock();
