@@ -4574,6 +4574,22 @@ fn bind_and_invalidate(gpu_va_space: u64, bind: impl FnOnce() -> NvStatus) -> Nv
     st
 }
 
+/// Evicts GPU L2 system-memory lines before writing GPU-cacheable external sysmem PTEs.
+/// Matches stock 580.178.04 `_nv046777rm` -> `_nv041642rm` (`!bIsVolatile && aperture in 2..=4`)
+/// -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_EVICT)` on Maxwell–Volta pre-GSP GPUs
+/// (`bNeedL2InvalidateAtUnmap` is unconditionally `0` via `_nv041643rm`).
+fn evict_cached_external_sysmem_l2_with(
+    cached: bool,
+    length: u64,
+    evict: impl FnOnce() -> Result<(), NvStatus>,
+) -> Result<(), NvStatus> {
+    if cached && length > 0 {
+        evict()
+    } else {
+        Ok(())
+    }
+}
+
 fn finish_or_rollback_external_map(
     tree: &mut SysmemPageTree,
     base: u64,
@@ -5369,6 +5385,25 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        if let Err(st) = evict_cached_external_sysmem_l2_with(cached, length, || {
+            #[cfg(test)]
+            if let Some(res) = tests::l2_evict_override() {
+                return res;
+            }
+            // SAFETY: `map_external` runs under `nv_rs_rmapi_lock` with no active borrow of
+            // `LIVE_ENGINES`.
+            unsafe { rmapi_node::evict_sysmem_from_l2(gpu_id) }
+        }) {
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: c"l2-evict".as_ptr(),
+                // SAFETY: `map_external` runs under `nv_rs_rmapi_lock`, which guards the GPU
+                // registry table read by `lookup_gpu_by_uuid`.
+                gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                    .map_or(-1, |(minor, _)| i32::from(minor)),
+                mapped_bytes: 0,
+            };
+            return Ok(st);
+        }
         let result = map_external_sysmem_runs(
             tree,
             base,
@@ -9273,6 +9308,30 @@ mod tests {
     impl Drop for TlbInvalidateGuard {
         fn drop(&mut self) {
             TLB_INVALIDATE.with(|cell| cell.set(self.0));
+        }
+    }
+
+    thread_local! {
+        static L2_EVICT_OVERRIDE: core::cell::Cell<Option<Result<(), NvStatus>>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    pub(super) fn l2_evict_override() -> Option<Result<(), NvStatus>> {
+        L2_EVICT_OVERRIDE.with(core::cell::Cell::get)
+    }
+
+    /// Forces external sysmem L2 eviction result in host `map_external` tests until dropped.
+    struct L2EvictGuard(Option<Result<(), NvStatus>>);
+
+    impl L2EvictGuard {
+        fn fails(st: NvStatus) -> Self {
+            Self(L2_EVICT_OVERRIDE.with(|cell| cell.replace(Some(Err(st)))))
+        }
+    }
+
+    impl Drop for L2EvictGuard {
+        fn drop(&mut self) {
+            L2_EVICT_OVERRIDE.with(|cell| cell.set(self.0));
         }
     }
 
@@ -20884,5 +20943,158 @@ mod tests {
                 assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE), "case {case}");
             });
         }
+    }
+
+    #[test]
+    fn external_sysmem_map_evicts_l2_only_when_gpu_cacheable_and_nonempty() {
+        let mut evicted = 0usize;
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(true, PAGE_4K, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1);
+
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(false, PAGE_4K, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1, "uncached external sysmem must not evict L2");
+
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(true, 0, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1, "zero-length external sysmem must not evict L2");
+
+        let err = evict_cached_external_sysmem_l2_with(true, PAGE_4K, || {
+            evicted += 1;
+            Err(nv_rs_core::rmapi::status::TIMEOUT)
+        });
+        assert_eq!(err, Err(nv_rs_core::rmapi::status::TIMEOUT));
+        assert_eq!(evicted, 2);
+
+        // Missing pre-GSP engine fails closed with INVALID_STATE (only GSP-RM GPUs bypass L2 evict);
+        // under `nv_rs_edu_guest`, `evict_sysmem_from_l2` is a no-op stub returning `Ok(())`.
+        // SAFETY: host unit test synchronized under the simulated RM API lock.
+        let missing = unsafe { with_rmapi_lock(|| rmapi_node::evict_sysmem_from_l2(0)) };
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!(missing, Err(status::INVALID_STATE));
+        #[cfg(nv_rs_edu_guest)]
+        assert_eq!(missing, Ok(()));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn map_external_cached_sysmem_l2_evict_failure_writes_no_ptes() {
+        const GPU: u32 = 41;
+        const TOKEN: u64 = 0x4101;
+        const H_SYSMEM: u32 = 0x4102;
+        const OS_TOKEN: u64 = 0x9410;
+        let base = 0x6_0000_0000u64;
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let _tlb = TlbInvalidateGuard::completes();
+        let _l2 = L2EvictGuard::fails(nv_rs_core::rmapi::status::TIMEOUT);
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let _page_trees = PageTreesTestGuard::lock();
+
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 1,
+            pid: std::process::id(),
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut alloc = nv_rs_core::rmapi::server::Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let mut noop = NoOpObjects;
+        assert_eq!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
+            unsafe {
+                (&mut *rm_node.node)
+                    .server
+                    .alloc(&caller, &mut alloc, false, &mut [], &mut noop)
+            },
+            status::OK
+        );
+        let client = alloc.new;
+        let mut device = 0x2000u32;
+        assert!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
+            unsafe {
+                (&mut *rm_node.node).server.import_resource(
+                    &caller,
+                    client,
+                    client,
+                    &mut device,
+                    0x0080,
+                    0xe0ac20,
+                    false,
+                )
+            }
+            .is_ok()
+        );
+        assert_eq!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
+            unsafe {
+                (&mut *rm_node.node).register_external_user_pages(
+                    client,
+                    device,
+                    H_SYSMEM,
+                    0,
+                    OS_TOKEN,
+                    PAGE_4K,
+                )
+            },
+            status::OK
+        );
+        let mut tree = tree_with_root(GPU);
+        tree.token = TOKEN;
+        tree.owner = 1;
+        // SAFETY: serialized under `_page_trees`.
+        unsafe { (*ptr::addr_of_mut!(PAGE_TREES)).push(tree) };
+
+        let writes_before = fake_vid_mem::with(|f| f.scalar_writes);
+        let mem = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_SYSMEM,
+        };
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1, // ReadWriteAtomic
+            caching_type: 2, // ForceCached (GPU-cacheable sysmem)
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let mut backend = KernelUvmBackend::default();
+        assert_eq!(
+            backend.map_external(TOKEN, &mem, base, PAGE_4K, 0, &attrs),
+            Ok(nv_rs_core::rmapi::status::TIMEOUT)
+        );
+        assert_eq!(backend.diagnostic.mapped_bytes, 0);
+        assert_eq!(
+            // SAFETY: `stage` is set to a static NUL-terminated C literal (`c"l2-evict"`).
+            unsafe { core::ffi::CStr::from_ptr(backend.diagnostic.stage) },
+            c"l2-evict"
+        );
+        assert_eq!(fake_vid_mem::with(|f| f.scalar_writes), writes_before);
+        let tree = find_tree_mut(TOKEN).unwrap();
+        assert!(tree.pde0_of(base).is_none());
     }
 }
