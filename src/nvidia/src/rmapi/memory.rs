@@ -7785,6 +7785,23 @@ pub fn map_flags_sent(flags: u32) -> u32 {
     flags & 0xfc7f_ffff | 0x300_0000
 }
 
+/// `NVOS33_FLAGS_CACHING_TYPE` (bits 25:23) of the 580 `nvos.h`.
+pub const MAP_FLAGS_CACHING_TYPE: u32 = 7 << 23;
+
+/// The NVOS33 flags `NV_ESC_RM_MAP_MEMORY` returns to an R620 or later caller, from the 580 flags
+/// this module returns (`returned`) and what the caller sent (`sent`).
+///
+/// 580.178.04 has `NVOS33_FLAGS_CACHING_TYPE` at 25:23 (`nvos.h:1823`); its dispatcher forces it to
+/// DEFAULT (`escape.c:529-530`) and a BAR1 map stores the caching type it used (`mapping_cpu.c:588`), so
+/// the caller reads them back. 620.85.02 removed the field (`nvos.h` defines nothing at 25:23), its
+/// dispatcher passes the flags through untouched (`escape.c:583-616`) and `mapping_cpu.c` no longer
+/// sets a caching type: those three bits come back as sent. Every other bit is the 580 answer (the
+/// MAPPING and ACCESS changes are the same in both). The caching type still selects the CPU mapping
+/// here; only the reply changes.
+pub const fn map_flags_returned_r620(returned: u32, sent: u32) -> u32 {
+    returned & !MAP_FLAGS_CACHING_TYPE | sent & MAP_FLAGS_CACHING_TYPE
+}
+
 /// Offset and length of a mapping against the object: an offset at or past the end is
 /// INVALID_BASE, an empty range or one past the end INVALID_LIMIT.
 pub fn map_range(size: u64, offset: u64, length: u64) -> Result<(), NvStatus> {
