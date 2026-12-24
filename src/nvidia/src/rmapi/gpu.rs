@@ -1569,7 +1569,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext7::CMD_DEV_1104,
     ctrl_ext7::CMD_DEV_1304,
     ctrl_ext7::CMD_DEV_1306,
-    ctrl_ext7::CMD_DEV_170F,
+    channel::CMD_SET_CHANNEL_PROPERTIES,
     ctrl_ext7::CMD_DEV_1711,
     ctrl_ext7::CMD_DEV_1712,
     ctrl_ext7::CMD_DEV_1801,
@@ -11490,6 +11490,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 (Kind::Device, channel::CMD_CHANNEL_LIST) => {
                     classes.channels.channel_list(client, params, self.nested)
                 }
+                (Kind::Device, channel::CMD_SET_CHANNEL_PROPERTIES) => {
+                    let facts = self.gpus.facts(entry.gpu_id);
+                    match facts.filter(|facts| facts.is_pre_gsp() && !facts.is_gv11b()) {
+                        Some(facts) if params.len() >= 16 => {
+                            // Like stock, only a channel of this client below this device.
+                            let channel = get(params, 0);
+                            let owner = classes.ancestor_device(client, channel);
+                            if owner.is_some_and(|owner| owner.handle == handle) {
+                                let minimum = facts.min_timeslice_us();
+                                classes.channels.set_channel_properties(
+                                    &mut *self.engine,
+                                    client,
+                                    minimum,
+                                    params,
+                                )
+                            } else {
+                                status::INVALID_CHANNEL
+                            }
+                        }
+                        Some(_) => status::INVALID_PARAM_STRUCT,
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
                 (Kind::Subdevice, channel::CMD_CTX_BUFFER_SIZE) => classes
                     .channels
                     .context_buffer_size(&mut *self.engine, &view, client, params),
@@ -13330,6 +13353,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         ) || matches!(
             method.id,
             channel::CMD_CHANNEL_LIST
+                | channel::CMD_SET_CHANNEL_PROPERTIES
                 | channel::CMD_CTX_BUFFER_SIZE
                 | channel::CMD_PROMOTE_CTX
                 | channel::CMD_EVICT_CTX
