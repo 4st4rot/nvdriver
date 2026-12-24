@@ -2935,6 +2935,8 @@ pub struct GpuProps {
     pub byte_1e38: bool,
     /// Per-device CUDA limit refcount (`0x801909` `_nv022243rm` `device+0x198`).
     pub cuda_limit_refs: u32,
+    /// The last `powerState` a client set (`0x2080205b`) was battery. AC until then: stock divergence SD-129.
+    pub on_battery: bool,
     /// `perf+0x881c8`: active clocking / power-mizer boost refcount (`0x2080a005`/`0x2080a006`).
     pub perf_boost_count: u32,
     /// `_nv029075rm+0x16c[0..3]`: resource lock counts (`0x20808163`/`0x20808164`).
@@ -2989,6 +2991,7 @@ impl GpuProps {
             sw_state_persistence: false,
             byte_1e38: false,
             cuda_limit_refs: 0,
+            on_battery: false,
             perf_boost_count: 0,
             resource_locks: [0; 3],
             unlock_nvenc_sessions: true,
@@ -14969,6 +14972,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // The copy-engine registers were never read from the GPU.
                     None => status::NOT_SUPPORTED,
                 }
+            }
+            // With GSP-RM, stock sends this control to it and returns its status.
+            ctrl_ext6::CMD_PERF20_205A if gpu.uses_gsp_rm() => status::NOT_SUPPORTED,
+            ctrl_ext6::CMD_PERF20_205A => ctrl_ext6::perf_205a(params, gpu.props.on_battery),
+            ctrl_ext6::CMD_PERF20_205B if !gpu.uses_gsp_rm() => {
+                let status =
+                    ctrl_ext6::dispatch(method.id, params).unwrap_or(status::NOT_SUPPORTED);
+                if status == status::OK {
+                    gpu.props.on_battery = get(params, 0) == 1;
+                }
+                status
             }
             // `_nv057670rm`: LTC mask and count, slice mask and count of partition `params[0]`.
             ctrl_ext6::CMD_FB_1328

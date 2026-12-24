@@ -1574,6 +1574,20 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
 - **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
 
+### SD-129: without GSP-RM the power source is AC until a client sets it
+- **Stock:** `0x2080205a` returns the state at `Perf+0x8e0ec`. The start of Perf (`_nv050970rm`) sets AC on a desktop GPU
+  and battery on a notebook GPU (`GPU+0x94c`). `0x2080205b` and power events of the board change it (`_nv050979rm`), and
+  each change sets the utilization thresholds and the allowed P-states again.
+- **nvdriver:** AC on every GPU without GSP-RM. `0x2080205b` changes the reply and nothing else, and the value stays when
+  the GPU stops and starts again. No power event reaches it.
+- **Why:** no notebook flag is read without GSP-RM, and only the GSP-RM route follows the ACPI power source.
+- **Stock's likely reason:** guess: a notebook GPU starts with the lower limits and gets the higher ones when the system
+  says that it is on AC.
+- **Suspect it when:** NVML says AC for a Maxwell, Pascal or Volta notebook GPU on battery, or clocks do not change when the
+  power cord is removed.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuProps::on_battery`, comment `stock divergence SD-129`).
+- **Status:** open.
+
 ## FIFO and PBDMA
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA

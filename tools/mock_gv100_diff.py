@@ -2679,7 +2679,7 @@ def check_rm_controls_unicorn_oracle() -> dict:
         0x20800809: (0x0, {0: 0, 7: 0}),
         0x2080110d: (0x0, {0: 0, 4: 2}),
         0x2080130c: (0x0, {4: 0, 11: 0}),
-        0x2080205a: (0x0, {0: 1}),
+        0x2080205a: (0x0, {0: 1}),  # the mock's Perf is not started; a started desktop GPU answers 0 (AC)
         0x20802093: (0x16, {}),
         0x20802609: (0x0, {0: 0, 4: 2}),
         0x20803010: (0x0, {0: 0, 83: 0}),
