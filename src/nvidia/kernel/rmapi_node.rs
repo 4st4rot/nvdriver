@@ -5364,7 +5364,7 @@ unsafe fn read_vbios_facts(
         if thermal_policy.is_some() {
             facts.vbios_thermal_policy = None;
         }
-        let mut vbios_pwr_limits = None;
+        let mut vbios_pwr = None;
         // Chip SKU carried by the ACPI `_ROM` image, read in the fallback block below;
         // the final read imports it and keeps the BAR0 value only when `_ROM` had none.
         let mut acpi_chip_sku: Option<[u8; 4]> = None;
@@ -5393,7 +5393,7 @@ unsafe fn read_vbios_facts(
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-            vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
+            vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
             facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
         } else {
             // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
@@ -5486,7 +5486,7 @@ unsafe fn read_vbios_facts(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
                     });
                     let acpi_pwr =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(|addr| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(|addr| {
                             acpi_cache.read32(addr, acpi_fetch)
                         });
                     let acpi_pwr = if acpi_cache.take_read_failure() {
@@ -5494,8 +5494,8 @@ unsafe fn read_vbios_facts(
                     } else {
                         acpi_pwr
                     };
-                    vbios_pwr_limits = acpi_pwr
-                        .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd));
+                    vbios_pwr = acpi_pwr
+                        .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd));
                     let acpi_ina = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(|addr| {
                         acpi_cache.read32(addr, acpi_fetch)
                     });
@@ -5595,7 +5595,7 @@ unsafe fn read_vbios_facts(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-                vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
+                vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 if let Some(slot) = thermal_policy.as_deref_mut() {
                     *slot = decode_vbios_thermal_policy(try_rd);
@@ -5622,7 +5622,8 @@ unsafe fn read_vbios_facts(
         } else {
             None
         };
-        (bios, vbios_pwr_limits)
+        facts.vbios_pwr_limits_not_tgp = vbios_pwr.is_some_and(|policy| !policy.tgp);
+        (bios, vbios_pwr.map(|policy| policy.limits))
     }
 }
 
@@ -15662,6 +15663,31 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     assert_eq!(facts.power_limit_mw, 260_000);
     assert_eq!(facts.vbios_pwr_limits, Some(expected_limits));
     assert_eq!(gpu_vbios_power_limits(gpu_id), Some(expected_limits));
+    assert!(!facts.vbios_pwr_limits_not_tgp);
+
+    // No TGP policy (index 0xff): the index at header byte 0x0d gives the limits, and the facts
+    // tell the two apart.
+    prom[0x401] = 0x0e;
+    prom[0x40a..0x40e].copy_from_slice(&[0xff, 0xff, 0xff, 0]);
+    prom[0x40e] = 0x0a;
+    put_u32(&mut prom, 0x40e + 2, 1);
+    put_u32(&mut prom, 0x40e + 6, 5_001_000);
+    put_u32(&mut prom, 0x40e + 10, 5_001_000);
+    let rd = |addr: u64| -> u32 {
+        addr.checked_sub(0x30_0000)
+            .and_then(|off| prom.get(off as usize..off as usize + 4))
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let pci = core::ptr::null_mut();
+    let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
+    let (_, limits) = unsafe { read_vbios_facts(pci, &mut facts, rd, try_rd, true, None, None) };
+    assert_eq!(limits.map(|l| l.default_mw), Some(5_001_000));
+    assert!(facts.vbios_pwr_limits_not_tgp);
+    // The mark goes with the limits when the next read finds nothing.
+    let none = |_: u64| -> Option<u32> { None };
+    let (_, limits) = unsafe { read_vbios_facts(pci, &mut facts, |_| 0, none, true, None, None) };
+    assert_eq!(limits, None);
+    assert!(!facts.vbios_pwr_limits_not_tgp);
     reset_gpu_power_limit_slot(gpu_id);
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 }

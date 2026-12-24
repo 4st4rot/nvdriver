@@ -17714,6 +17714,30 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
     assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
     assert_eq!(word(&info, 0x8c), 1);
 
+    // Limits of another policy than the total GPU power one leave the byte at 0, and policy
+    // index 1 (`nvidia-smi -pl`, also its reset) cannot be set, as `_nv058597rm` answers.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_pwr_limits_not_tgp = true;
+    assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
+    assert_eq!(word(&info, 0x8c), 0);
+    for mw in [60_000u32, u32::MAX] {
+        let mut set = std::vec![0u8; 12];
+        set[..2].copy_from_slice(&[1, 0xfd]);
+        set[4..8].copy_from_slice(&mw.to_le_bytes());
+        let sent = set.clone();
+        assert_eq!(gp104.control(0x2080_e61e, &mut set), 0x56);
+        assert_eq!(set, sent);
+    }
+    let facts = gp104.node.gpus.facts(Gp100Subdevice::GPU_ID).unwrap();
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 0)
+    );
+
     let mut ctrl = std::vec![0u8; 1440];
     assert_eq!(gp104.control(0x2080_852c, &mut ctrl), status::OK.0);
     assert_eq!(word(&ctrl, 0x04), 0);
