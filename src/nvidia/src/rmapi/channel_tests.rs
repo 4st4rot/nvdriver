@@ -9714,4 +9714,18 @@ fn physical_channel_count_follows_the_channel_table() {
     assert_eq!(count(&mut world).1, 1);
     assert_eq!(world.free(TSG), 0);
     assert_eq!(count(&mut world).1, 1);
+
+    // Without a running engine there are no ids. Stock without its id lists gives 0xffffffff and 0
+    // here, and 0 for index 1 of FIFO_GET_INFO. The id of the freed group is in use again when the
+    // engine is back.
+    let engine = std::mem::replace(&mut world.engine.kernel.channels, 0);
+    assert_eq!(count(&mut world), (u32::MAX, 0));
+    let mut params = [0u8; 2056];
+    put(&mut params, 0, 1);
+    put(&mut params, 4, 1);
+    put(&mut params, 8, 0xa5a5_a5a5);
+    let (status, reply) = world.control(SUBDEVICE, 0x2080_1109, &params);
+    assert_eq!((status, word(&reply, 8)), (0, 0));
+    world.engine.kernel.channels = engine;
+    assert_eq!(count(&mut world), (0x1000, 1));
 }

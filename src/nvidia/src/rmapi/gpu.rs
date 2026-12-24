@@ -3393,7 +3393,8 @@ impl GpuFacts {
             2 if gv100 => channel::MAX_GROUP_CHANNELS as u32,
             2 => 32,
             // Subcontexts in one group. GV100 (`_nv040326rm`) reads 0x404030 bits 11:0, 0x40 on
-            // the traced V100; `_nv040325rm` is GM107 and GM108, `_nv040327rm` GM200 to GP108.
+            // the traced V100, because `_nv005792rm` sets KernelFifo+0x44d there; `_nv040325rm` is
+            // GM107 and GM108, `_nv040327rm` GM200 to GP108.
             3 | 10 if gv100 => channel::MAX_SUBCONTEXTS,
             3 | 10 if self.arch()[0] == 0x110 => 1,
             3 | 10 => 2,
@@ -15249,14 +15250,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 let channels = self.engine.kernel_ids(entry.gpu_id).channels;
                 ctrl_ext6::fifo_info(params, &|index| gpu.fifo_info_value(index, channels))
             }
-            // `_nv057760rm`: channel ids of the GPU, then the group ids in use.
+            // `_nv057760rm`: channel ids of the GPU, then the group ids in use. Without channel ids
+            // (no running engine) it gives 0xffffffff and 0.
             ctrl_ext7::CMD_SUBDEV_1108 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
                 let kernel = self.engine.kernel_ids(entry.gpu_id);
                 let in_use = self
                     .classes
                     .channels
                     .group_ids_in_use(entry.gpu_id, &kernel);
-                put(params, 0, kernel.channels);
+                put(
+                    params,
+                    0,
+                    if kernel.channels == 0 {
+                        u32::MAX
+                    } else {
+                        kernel.channels
+                    },
+                );
                 put(params, 4, in_use);
                 status::OK
             }
