@@ -380,8 +380,8 @@ rows in [README.md](../README.md):
 
 ```sh
 # Stop whatever owns the display first (display manager, compositor service).
-sudo ./scanout-retest.sh                  # picks the card owned by nvidia_rs_drm
-sudo ./scanout-retest.sh --connector DP-1 --frames 240 --hold-ms 10000
+sudo ./scanout-retest.sh --modeset        # picks the card owned by nvidia_rs_drm
+sudo ./scanout-retest.sh --modeset --connector DP-1 --frames 240 --hold-ms 10000
 sudo ./scanout-retest.sh --probe-only     # read-only: connectors + connector-ID set
 ```
 
@@ -393,7 +393,9 @@ sticky, not group/other-writable, and the work directory itself must not be
 group/other-writable even when sticky. The default cache base goes through the
 same ancestor checks, and the run directory is opened and verified through its
 descriptor before anything is written or executed in it. It refuses to run while
-another process holds the card open, takes over scanout for the flip stage,
+another process holds the card open, and each time before it opens the card it checks
+for a kernel oops and for nvidia tasks stuck in D state. Every helper has its own
+timeout; a timeout ends the run with `fail-timeout`. With `--modeset` it takes over scanout for the flip stage,
 removes the test pattern again, and reads back a `dmesg` window. The window starts at the first
 occurrence of the last line of its initial read; a missing boundary is treated
 as `incomplete`, never as a complete window. Verdict lines go to stdout and to

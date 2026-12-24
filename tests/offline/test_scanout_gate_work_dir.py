@@ -57,6 +57,13 @@ class TestWorkDir(unittest.TestCase):
             self.assertIn(proc.returncode, (2, 3), proc.stderr)
             self.assertTrue(work.is_dir())
 
+    def test_modeset_must_be_requested(self):
+        for args in ((), ("--modeset", "--probe-only")):
+            proc = subprocess.run(["bash", str(SCRIPT), *args], capture_output=True,
+                                  text=True, timeout=20, check=False)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("--modeset to take over the display", proc.stderr)
+
     def test_rejects_zero_frames(self):
         proc = self.run_gate("--frames", "0")
         self.assertEqual(proc.returncode, 2, proc.stderr)

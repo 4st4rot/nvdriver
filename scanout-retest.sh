@@ -11,6 +11,11 @@
 # process and writes no host configuration. It takes over scanout on the chosen
 # card for the duration of the flip stage, so run it after whatever owned the
 # display was stopped, and expect a blank screen until that owner repaints.
+# That stage therefore needs an explicit --modeset; --probe-only never sets a mode.
+#
+# Before each helper opens the card the gate checks for a kernel oops and for an
+# nvidia task stuck in D state, and each helper runs under its own timeout. A
+# failed check or a timeout ends the run: nothing is retried (AGENTS.md).
 #
 # The verdict is deliberately narrow. Flips are confirmed by the driver's
 # page-flip events, not by reading the display engine back, so a pass means
@@ -32,6 +37,7 @@
 #   3  no card owned by the expected driver
 #   4  probe failed (no connected connector with modes)
 #   5  the helpers could not be built
+#   6  the health check failed or a helper timed out; the card is not opened again
 
 set -uo pipefail
 umask 077
@@ -46,6 +52,8 @@ CONNECTOR=""
 FRAMES=120
 HOLD_MS=5000
 PROBE_ONLY=0
+MODESET=0
+PROBE_TIMEOUT=15
 FORCE=0
 WORK=""
 WORK_DISPLAY=""
@@ -56,8 +64,10 @@ CC=${CC:-cc}
 
 usage() {
   cat <<EOF
-usage: $PROG [options]
+usage: $PROG --modeset|--probe-only [options]
 
+  --modeset            take over the display: set a mode, show a test pattern and
+                       flip pages; the screen stays blank until its owner repaints
   --card PATH          DRM node to test (default: the card owned by --expect-driver)
   --expect-driver NAME driver the card must belong to (default: $EXPECT_DRIVER)
   --connector NAME     connector to drive, e.g. DP-1 (default: first connected one)
@@ -94,6 +104,7 @@ while [ $# -gt 0 ]; do
     --hold-ms) [ $# -ge 2 ] || die 2 "--hold-ms needs a value"; HOLD_MS=$2; shift 2 ;;
     --work) [ $# -ge 2 ] || die 2 "--work needs a value"; WORK=$2; WORK_EXPLICIT=1; shift 2 ;;
     --probe-only) PROBE_ONLY=1; shift ;;
+    --modeset) MODESET=1; shift ;;
     --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die 2 "unknown argument: $1" ;;
@@ -103,6 +114,8 @@ done
 case $FRAMES in ''|*[!0-9]*) die 2 "--frames must be a number" ;; esac
 [ "$FRAMES" -gt 0 ] || die 2 "--frames must be greater than zero"
 case $HOLD_MS in ''|*[!0-9]*) die 2 "--hold-ms must be a number" ;; esac
+[ $((MODESET + PROBE_ONLY)) -eq 1 ] ||
+  die 2 "pass --modeset to take over the display, or --probe-only to only read connectors"
 
 # --- work directory -------------------------------------------------------
 #
@@ -335,6 +348,38 @@ trap finalize_exit EXIT
 
 prepare_work_dir "${WORK:-}"
 
+# --- health check ---------------------------------------------------------
+#
+# AGENTS.md: no open of an NVIDIA node after an oops or while an nvidia task hangs
+# in D state. A runtime thread in its idle park is not a hang
+# (docs/RUNTIME_KTHREAD_STATES.md).
+health_problem() {
+  local taint tasks stuck
+
+  taint=$(cat /proc/sys/kernel/tainted 2>/dev/null)
+  case $taint in
+    ''|*[!0-9]*) echo "cannot read /proc/sys/kernel/tainted"; return 0 ;;
+  esac
+  if (( (taint & 128) != 0 )); then
+    echo "the kernel has oopsed (tainted=$taint)"
+    return 0
+  fi
+  tasks=$(ps -eLo stat,comm,wchan:32 2>/dev/null) && [ -n "$tasks" ] ||
+    { echo "cannot list tasks"; return 0; }
+  stuck=$(awk '$1 ~ /^D/ && $2 ~ /nv_open_q|nvidia/ &&
+    !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait") { print $2; exit }' <<<"$tasks")
+  [ -z "$stuck" ] || echo "task $stuck is stuck in D state"
+}
+
+require_healthy() {
+  local problem
+
+  problem=$(health_problem)
+  [ -z "$problem" ] && return 0
+  say "HEALTH stop $problem"
+  finish "fail-health" 6
+}
+
 # --- card selection -------------------------------------------------------
 
 driver_of() {
@@ -467,12 +512,14 @@ forward_signal() {
 trap forward_signal INT TERM HUP
 
 # Run a command in the background so forward_signal can terminate and reap it
-# before the reporting path runs.
+# before the reporting path runs. `timeout` passes TERM on, so the helper still
+# removes its test pattern; it is killed only if it does not react to that.
 run_tracked() {
-  local logfile=$1 rc pid
+  local logfile=$1 limit=$2 rc pid
 
-  shift
-  "$@" >"$logfile" 2>&1 &
+  shift 2
+  require_healthy
+  timeout --kill-after=10 "$limit" "$@" >"$logfile" 2>&1 &
   pid=$!
   CHILD=$pid
   # A signal that arrived between the INTERRUPTED check and CHILD=$pid saw an
@@ -483,6 +530,10 @@ run_tracked() {
   wait "$pid"
   rc=$?
   CHILD=""
+  if [ "$INTERRUPTED" -eq 0 ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; }; then
+    say "TIMEOUT after ${limit}s (see ${logfile##*/}); check the kernel log before opening the card again"
+    finish "fail-timeout" 6
+  fi
   return "$rc"
 }
 
@@ -490,6 +541,7 @@ run_tracked() {
 
 command -v "$CC" >/dev/null || die 2 "no C compiler: $CC"
 command -v pkg-config >/dev/null || die 2 "pkg-config not found"
+command -v timeout >/dev/null || die 2 "timeout not found"
 pkg-config --exists libdrm || die 2 "libdrm development files not found"
 
 : >"$WORK/build.log"
@@ -586,7 +638,7 @@ fi
 
 # --- probe ----------------------------------------------------------------
 
-if run_tracked "$WORK/probe.log" "$HELPER" --card "$CARD" --list; then
+if run_tracked "$WORK/probe.log" "$PROBE_TIMEOUT" "$HELPER" --card "$CARD" --list; then
   CONNECTED=$(grep -cE '^CONNECTOR [^ ]+ connected modes=[1-9]' "$WORK/probe.log")
   CONNECTED_RC=$?
   if [ "$CONNECTED_RC" -gt 1 ]; then
@@ -629,7 +681,7 @@ say "PROBE_CLASS $PROBE_CLASS"
 if [ "$CARD_DRIVER" != nvidia_rs ]; then
   say "CONNECTOR_IDS not-applicable driver=$CARD_DRIVER"
 else
-  if run_tracked "$WORK/display.log" "$PROBE" --card "$CARD"; then
+  if run_tracked "$WORK/display.log" "$PROBE_TIMEOUT" "$PROBE" --card "$CARD"; then
     ENUM_MASK=$(grep -m 1 '^CONNECTOR_ID_MASK=' "$WORK/display.log")
     ENUM_MASK_RC=$?
     ENUM_COUNT=$(grep -m 1 '^CONNECTOR_ID_COUNT=' "$WORK/display.log")
@@ -661,13 +713,15 @@ fi
 # the pattern on the CRTC, the child is the only thing that can take it down,
 # and a hold of a few seconds is long enough to be interrupted.
 run_helper() {
-  run_tracked "$WORK/stage1.log" "$@"
+  # Setup and teardown, the hold, and the helper's own 500 ms limit per flip.
+  run_tracked "$WORK/stage1.log" $((30 + 10#$HOLD_MS / 1000 + 10#$FRAMES / 2)) "$@"
 }
 
 STAGE_RC=0
 CONNECTOR_ARGS=()
 [ -n "$CONNECTOR" ] && CONNECTOR_ARGS=(--connector "$CONNECTOR")
 if [ "$INTERRUPTED" -eq 0 ]; then
+  note "WARNING: taking over scanout on $CARD; the screen shows a test pattern, then stays blank until its owner repaints"
   run_helper "$HELPER" --card "$CARD" ${CONNECTOR_ARGS[@]+"${CONNECTOR_ARGS[@]}"} \
     --frames "$FRAMES" --hold-ms "$HOLD_MS" || STAGE_RC=$?
 fi
