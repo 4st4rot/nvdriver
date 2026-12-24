@@ -11816,10 +11816,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             if crate::ga10x::any_active()
                 || crate::gsp_route::host_event_trigger_control(escape, top)
             {
-                if let Some(v) = crate::gsp_route::pre(
+                if let Some(v) = crate::gsp_route::pre_for_file(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     owner,
+                    file_owner,
                     control_node,
                     escape,
                     top,

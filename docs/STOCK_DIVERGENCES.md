@@ -1793,3 +1793,21 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`control_with_version`), `src/nvidia/src/rmapi/node.rs`
   (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
 - **Status:** open.
+
+### SD-127: R620 userspace on 580 GSP-RM is told the 620 ZBC depth table size, not the firmware's own
+- **Stock:** 620.85.02 CPU-RM forwards `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (`0x9096_0106`, ROUTE_TO_PHYSICAL)
+  to 620 GSP-RM, whose handler answers DEPTH from a per-chip size HAL (3 on every variant that is not the 0 stub, so `(1, 2)`) and an
+  unknown table type with `(0, 0)` (`gsp_ga10x.bin` 620.85.02, ZbcApi export table). A GA102 capture shows
+  `(1, 2)`. 580 GSP-RM answers `(1, 15)` for DEPTH and for any type other than COLOR.
+- **nvdriver:** with `ga10x_gsp=1` (580 firmware) and a file that negotiated R620 or later, the 580 answer is
+  rewritten to the 620 one. The 580 firmware's depth table itself still has 15 entries, so a depth clear value
+  that lands at index 3 or above (a `SET_ZBC_DEPTH_CLEAR` with a new value; whether 620 firmware refuses that
+  third value is not established) is in the table but not in the range R620 userspace reads.
+- **Why:** 620 userspace walks every entry of the reported range with `0x9096_0107`; the 580 range cost 13 extra
+  controls per table walk (156 in one Vulkan CTS case) and differed from stock.
+- **Stock's likely reason:** not applicable (the 620 firmware has the smaller table).
+- **Suspect it when:** a Vulkan/GL depth fast clear with a non-default depth value behaves differently from stock
+  under 620 userspace on the 580 firmware, or `0x9096_0102` succeeds where stock refuses it.
+- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`zbc_table_size_reply_r620`),
+  `src/nvidia/kernel/gsp_route.rs` (`r620_reply_on_580`).
+- **Status:** open.

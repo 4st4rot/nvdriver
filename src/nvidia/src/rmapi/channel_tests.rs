@@ -4424,7 +4424,7 @@ fn vid_heap_free_requires_the_whole_parameter_block() {
 #[test]
 fn ga10x_vid_heap_free_runs_the_route_free_hooks() {
     let route = include_str!("../../kernel/gsp_route.rs");
-    let pre = fn_body(route, "pre");
+    let pre = fn_body(route, "pre_for_file");
     let post = fn_body(route, "post");
     let pre_free = fn_body(route, "pre_free");
     let rm_free_object = fn_body(route, "rm_free_object");
