@@ -8371,6 +8371,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn cache_instance(&self, client: u32, handle: u32) -> Option<u8> {
         self.find(client, handle)?.cache_instance
     }
+    /// The space 0x801806 on `device` describes and the GPU id of that space: the device's own for `handle` 0, else
+    /// the VA space `handle` names (`vaspaceGetByHandleOrDeviceDefault`).
+    pub fn va_caps_space(
+        &self,
+        gpus: &GpuTable,
+        device: &Entry,
+        handle: u32,
+    ) -> Result<(VaSpace, u32), NvStatus> {
+        if handle == 0 {
+            if device.va_mode == 2 {
+                return Err(status::INVALID_STATE);
+            }
+            if !device.default_va_geometry {
+                return Err(status::NOT_SUPPORTED);
+            }
+            return Ok((device_default_space(gpus, device), device.gpu_id));
+        }
+        match self.find(device.client, handle) {
+            None => Err(status::OBJECT_NOT_FOUND),
+            Some(entry) if entry.kind != Kind::VaSpace => Err(status::INVALID_OBJECT_HANDLE),
+            Some(entry) => self
+                .space(device.client, handle)
+                .map(|space| (space, entry.gpu_id))
+                .ok_or(status::INVALID_STATE),
+        }
+    }
     /// The address space behind a 0x90f1 object.
     pub fn space(&self, client: u32, handle: u32) -> Option<VaSpace> {
         self.find_space_entry(client, handle)
@@ -10397,26 +10423,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// The format is that of the space's own GPU, as `gvaspaceGetVasInfo` takes it from the
     /// primary GPU of the space's `gpuMask`, not from the device the control names.
     fn va_caps(&self, device: &Entry, params: &mut [u8]) -> NvStatus {
-        let handle = get(params, 164);
-        let (space, gpu_id) = if handle == 0 {
-            if device.va_mode == 2 {
-                return status::INVALID_STATE;
-            }
-            if !device.default_va_geometry {
-                return status::NOT_SUPPORTED;
-            }
-            (self.default_space(device), device.gpu_id)
-        } else {
-            match self.classes.find(device.client, handle) {
-                None => return status::OBJECT_NOT_FOUND,
-                Some(entry) if entry.kind != Kind::VaSpace => return status::INVALID_OBJECT_HANDLE,
-                Some(entry) => match self.classes.space(device.client, handle) {
-                    Some(space) => (space, entry.gpu_id),
-                    None => return status::INVALID_STATE,
-                },
-            }
-        };
-        vaspace::va_caps(&space, self.mmu_format(gpu_id), params)
+        match self
+            .classes
+            .va_caps_space(self.gpus, device, get(params, 164))
+        {
+            Ok((space, gpu_id)) => vaspace::va_caps(&space, self.mmu_format(gpu_id), params),
+            Err(status) => status,
+        }
     }
 
     /// GMMU format of the chip with this GPU id.
