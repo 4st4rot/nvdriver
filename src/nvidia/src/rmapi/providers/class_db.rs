@@ -218,19 +218,45 @@ pub fn class_list_for_arch(
     capacity: u32,
     list: &mut [u8],
 ) -> Result<u32, NvStatus> {
+    write_class_list(records_for_arch(arch, stage), capacity, Some(list))
+}
+
+/// `_nv030463rm` for one engine descriptor; without a list it only counts.
+pub fn engine_class_list_for_arch(
+    arch: [u32; 3],
+    stage: Stage,
+    descriptor: u32,
+    capacity: u32,
+    list: Option<&mut [u8]>,
+) -> Result<u32, NvStatus> {
+    // Stock Pascal attaches 0xc0b5 before 0xc1b5; `records_for_arch` adds it at the end.
+    let part = |first: bool| {
+        records_for_arch(arch, stage)
+            .filter(move |&(class, engine)| engine == descriptor && (class == 0xc0b5) == first)
+    };
+    write_class_list(part(true).chain(part(false)), capacity, list)
+}
+
+fn write_class_list(
+    records: impl Iterator<Item = (u32, u32)>,
+    capacity: u32,
+    mut list: Option<&mut [u8]>,
+) -> Result<u32, NvStatus> {
     let mut count = 0u32;
     // The original's "previous class" starts at 0.
     let mut previous = 0u32;
     let mut overflow = false;
-    for (class, _) in records_for_arch(arch, stage) {
+    for (class, _) in records {
         if class == previous {
             continue;
         }
-        let offset = count as usize * 4;
-        if count < capacity && offset + 4 <= list.len() {
-            list[offset..offset + 4].copy_from_slice(&class.to_le_bytes());
-        } else {
-            overflow = true;
+        if let Some(list) = list.as_deref_mut() {
+            let offset = count as usize * 4;
+            if count < capacity && offset + 4 <= list.len() {
+                crate::le::idx::put_u32(list, offset, class);
+            } else {
+                overflow = true;
+            }
         }
         count += 1;
         previous = class;

@@ -416,6 +416,19 @@ pub static ENGINE_TABLE: [(u32, u32, bool, u32); 57] = [
     (0x32, 0xf3e15500, false, 0x27),
 ];
 
+/// Engine descriptor of an NV2080 engine type: `_nv030692rm` (NV2080 to RM type), then
+/// `_nv031277rm` (search of the table above, whatever the valid byte says). Types 0x40 to
+/// 0x53 name the copy engines 0 to 19 a second time.
+pub fn engine_descriptor(engine_type: u32) -> Option<u32> {
+    if let 0x40..=0x53 = engine_type {
+        return Some(class_db::ENGINE_COPY + (engine_type - 0x40));
+    }
+    ENGINE_TABLE
+        .iter()
+        .find(|(_, _, _, reported)| *reported == engine_type)
+        .map(|(_, descriptor, _, _)| *descriptor)
+}
+
 /// 0x20800170 `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`: the count, then one NV2080 engine type
 /// for each valid table entry whose engine descriptor still owns a class record. Words
 /// after the list are not written.

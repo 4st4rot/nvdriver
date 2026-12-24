@@ -14869,6 +14869,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
+            // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
+            ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
+                let Some(descriptor) = kernel_ce::engine_descriptor(get(params, 0)) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                // The stage of `CMD_ENGINES`, so both controls name the same engines.
+                let Some(stage) = gpu.engine_stage() else {
+                    return status::NOT_SUPPORTED;
+                };
+                let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
+                match class_db::engine_class_list_for_arch(
+                    gpu.arch(),
+                    stage,
+                    descriptor,
+                    get(params, 4),
+                    list,
+                ) {
+                    Ok(count) => {
+                        put(params, 4, count);
+                        status::OK
+                    }
+                    Err(status) => status,
+                }
+            }
             vaspace::CMD_VA_CAPS => self.va_caps(&entry, params),
             vaspace::CMD_P2P_REGISTER_VA_SPACE | vaspace::CMD_P2P_UNREGISTER_VA_SPACE => {
                 let exists = self.classes.find(object.client, get(params, 0)).is_some();
