@@ -2790,7 +2790,7 @@ pub struct GpuFacts {
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
-    /// `None` elsewhere or when not read, which keeps the UUID-derived PDI of `0x20800102`.
+    /// `None` elsewhere or when not read: `0x20800102` then answers `NOT_SUPPORTED` for the PDI.
     pub gp100_pdi: Option<u64>,
     /// Tesla P100 PCIe 16 GB (10de:15f8) only: the chip SKU from the VBIOS (BIT `'i'` data +
     /// 0x30, `nvml_ctrl::read_prom_chip_sku`), NUL-terminated; all zero while unknown.
@@ -4233,7 +4233,7 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
 /// ChipHal `0x18..=0x23`:
 /// - `GM107`, `GM108` (`ChipHal 0x18..=0x19`, `_nv029001rm`) and `GM200`, `GM204`, `GM206`
 ///   (`ChipHal 0x1a..=0x1c`, `_nv029002rm`): neither fuse id is present (`0x56`), so Maxwell
-///   returns `None` and keeps the UUID-derived PDI.
+///   returns `None` and has no PDI.
 /// - `GP100` (`ChipHal 0x1d`, `_nv029003rm`): `0x344` and `0x358`; the Tesla P100 PCIe 16 GB
 ///   mmiotrace shows `0x21344`/`0x21358` [O], with no PCI device ID filter in `_nv029324rm`.
 /// - `GP102`, `GP104`, `GP106` (`ChipHal 0x1e..=0x20`, `_nv029004rm` via `0xc0000000` /
@@ -4276,11 +4276,11 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     gemini_board: bool,
     params: &mut [u8],
 ) -> NvStatus {
-    gpu_info_v2_for_gpu(pdi, gemini_board, None, true, params)
+    gpu_info_v2_for_gpu(Some(pdi), gemini_board, None, true, params)
 }
 
 pub(super) fn gpu_info_v2_for_gpu(
-    pdi: u64,
+    pdi: Option<u64>,
     gemini_board: bool,
     props: Option<&GpuProps>,
     tesla_brand: bool,
@@ -4301,8 +4301,12 @@ pub(super) fn gpu_info_v2_for_gpu(
             0x11 => u32::from(tesla_brand),
             0x31 | 0x37 | 0x3d => 1,
             0x22 => u32::from(gemini_board),
-            0x23 => pdi as u32,
-            0x24 => (pdi >> 32) as u32,
+            // `_nv029324rm` ends the list with 0x56 when the chip has no PDI fuse words.
+            0x23 | 0x24 => match pdi {
+                Some(pdi) if idx == 0x23 => pdi as u32,
+                Some(pdi) => (pdi >> 32) as u32,
+                None => return status::NOT_SUPPORTED,
+            },
             0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 => 0,
             // _nv029324rm [D/E], COMPR_BIT_BACKING_COPY_TYPE. A virtual GPU
             // always uses a virtual copy, otherwise the memory manager decides.
@@ -13578,7 +13582,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // Pascal (GP100..GP108) and Volta (GV100): the fuse PDI stock prints, when the words were read.
             CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
                 gpu_info_v2_for_gpu(
-                    gpu.gp100_pdi.unwrap_or_default(),
+                    gpu.gp100_pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
                     Some(&gpu.props),
                     gpu.is_tesla_brand(),
@@ -13600,6 +13604,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     0x0000_d2c3_d23f_25ce
                 };
+                // Without fuse words there is no PDI (stock divergence SD-138). Not compared with
+                // stock: GSP-RM and virtual GPUs keep the bytes of the UUID.
+                let pdi = (gpu.uses_gsp_rm() || gpu.props.is_virtual).then_some(pdi);
                 gpu_info_v2_for_gpu(
                     pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
