@@ -64,8 +64,7 @@ BEGIN {
                 }
             }
         }
-        if (rc > 0)
-            close(map)
+        close(map)
         if (selected_seen)
             filter_enabled = 1
     }

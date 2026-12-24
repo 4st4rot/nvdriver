@@ -746,9 +746,6 @@ fi
 # Keep the handler installed through reporting: a signal during log_window or
 # the report still lets the common path publish TEARDOWN and VERDICT.
 
-LOG_FILTER_CONNECTOR=$PROBE_CONNECTOR
-log_window
-
 STAGE1=error
 STAGE1_REASON="rc=$STAGE_RC"
 case $STAGE_RC in
@@ -785,6 +782,11 @@ case $STAGE_RC in
   6) STAGE1=fail; STAGE1_REASON="the test pattern could not be removed from the CRTC" ;;
   7) STAGE1=interrupted; STAGE1_REASON="interrupted by a signal" ;;
 esac
+# Filter only against the connector the helper actually tested.
+if [ -n "${RESULT_CONNECTOR:-}" ]; then
+  LOG_FILTER_CONNECTOR=$RESULT_CONNECTOR
+fi
+log_window
 say "STAGE1 $STAGE1 $STAGE1_REASON"
 grep -E '^(TEARDOWN|RESULT) ' "$WORK/stage1.log" | sed 's/^/  /' | tee -a "$VERDICT_FILE"
 TEARDOWN_PIPE=("${PIPESTATUS[@]}")

@@ -105,6 +105,10 @@ class TestDmesgErrors(unittest.TestCase):
         proc = self.count([DPCD_OTHER, AUX_OTHER], selected="HDMI-A-1", mapping=None)
         self.assert_counts(proc, errors=2)
 
+    def test_missing_selected_connector_disables_filtering(self):
+        proc = self.count([DPCD_OTHER, AUX_OTHER], selected="DP-9")
+        self.assert_counts(proc, errors=2, ignored=0)
+
 
 if __name__ == "__main__":
     unittest.main()
