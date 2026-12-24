@@ -13907,6 +13907,44 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     );
 }
 
+/// The unit limits that the GL and Vulkan libraries read: GPCs (index 0x14), TPCs in a GPC (0x17) and SMs in a TPC (0x20).
+/// Pascal: the unit tables in stock 580.178.04. GM107: the GTX 850M above. The old code gives the GV100 row for every
+/// Pascal chip, so all six Pascal rows fail on it.
+#[test]
+fn gr_info_unit_limits_follow_the_chip() {
+    use crate::rmapi::gpu::gr_info_for_arch;
+
+    const CHIPS: [([u32; 3], [u32; 3]); 8] = [
+        ([0x110, 7, 0xa2], [1, 5, 1]),
+        ([0x130, 0, 0xa1], [6, 5, 1]),
+        ([0x130, 2, 0xa1], [6, 5, 1]),
+        ([0x130, 4, 0xa1], [6, 5, 1]),
+        ([0x130, 6, 0xa1], [6, 5, 1]),
+        ([0x130, 7, 0xa1], [2, 3, 1]),
+        ([0x130, 8, 0xa1], [2, 3, 1]),
+        ([0x140, 0, 0xa1], [6, 7, 2]),
+    ];
+    let fs = GrFloorsweeping {
+        gpc_mask: 0x1,
+        tpc_masks: [0x1, 0, 0, 0, 0, 0, 0, 0],
+    };
+    let got = CHIPS.map(|(arch, _)| {
+        let mut params = [0u8; 16];
+        params[0] = 3;
+        params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut nested = [0u8; 24];
+        for (i, index) in [0x14, 0x17, 0x20].into_iter().enumerate() {
+            nested[8 * i] = index;
+        }
+        assert_eq!(
+            gr_info_for_arch(arch, &fs, &params, &mut nested),
+            status::OK
+        );
+        [0, 1, 2].map(|i| word(&nested, 8 * i + 4))
+    });
+    assert_eq!(got, CHIPS.map(|(_, expected)| expected));
+}
+
 #[test]
 fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     let gv11b = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);

@@ -5337,6 +5337,19 @@ const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
     })
 }
 
+/// GR info entries that the GL, Vulkan and CUDA libraries read and where Pascal differs from the GV100 values in
+/// `fill_gr_info`. Stock 580.178.04: the unit tables of `_nv030621rm` (GP100), `_nv030622rm` (GP102, GP104, GP106) and
+/// `_nv030623rm` (GP107, GP108), and `_nv033076rm` for index 0x20.
+const fn pascal_gr_info(chip: u32, idx: u32) -> Option<u32> {
+    Some(match (idx, chip) {
+        (0x14, 7 | 8) => 2,         // GPCs
+        (0x17, 0 | 2 | 4 | 6) => 5, // TPCs in a GPC
+        (0x17, 7 | 8) => 3,
+        (0x20, 0 | 2 | 4 | 6 | 7 | 8) => 1, // SMs in a TPC
+        _ => return None,
+    })
+}
+
 fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -> NvStatus {
     // Both pointer-based controls copy their temporary list back only after every index succeeds.
     if entries.iter().any(|entry| get(entry, 0) > 0x39) {
@@ -5382,6 +5395,7 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
         };
         let val = match (arch, gm107_gr_info(idx, sm_count)) {
             ([0x110, 7, _], Some(gm107)) => gm107,
+            ([0x130, chip, _], _) => pascal_gr_info(chip, idx).unwrap_or(val),
             _ => val,
         };
         put(entry, 4, val);
