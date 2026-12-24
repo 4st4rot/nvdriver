@@ -53,6 +53,10 @@ stage_ad102_firmware() (
       return 1
     fi
     kcfg=$(< "$kconfig")
+    if [[ -z "$kcfg" ]]; then
+      echo "ERROR: NV_RS_KERNEL_CONFIG is empty: $kconfig" >&2
+      return 1
+    fi
   elif [[ -r "/boot/config-$release" ]]; then
     kcfg=$(< "/boot/config-$release")
   elif [[ "$release" == "$(uname -r)" && -r /proc/config.gz ]] && command -v gzip >/dev/null 2>&1; then

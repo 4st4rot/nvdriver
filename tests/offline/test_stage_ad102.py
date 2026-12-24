@@ -106,6 +106,14 @@ class StageAdaTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("NV_RS_KERNEL_CONFIG is not a readable file", result.stderr)
 
+    def test_empty_kernel_config_override_fails(self):
+        self.obj.unlink()
+        empty = self.root / "empty.config"
+        empty.write_text("")
+        result = self.stage(NV_RS_KERNEL_CONFIG=str(empty))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NV_RS_KERNEL_CONFIG is empty", result.stderr)
+
     def test_alternate_packaged_firmware_needs_no_object(self):
         self.obj.unlink()
         for part in self.parts:
