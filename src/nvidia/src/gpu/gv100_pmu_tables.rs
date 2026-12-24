@@ -276,7 +276,7 @@ impl<'a> Vbios<'a> {
     }
 
     /// Opens the v1 Fan Policy ROM table through the checked last BIT P v2
-    /// token. The returned view describes candidates for host inspection.
+    /// token. The returned view describes candidates, not admitted policies.
     pub fn gv100_fan_policy_candidates(&self) -> Option<Gv100FanPolicyCandidates<'a>> {
         // _nv037435rm: the 24-dword layout first includes slot 0x5c.
         // Stock divergence SD-94: require the full admitted token and table.
@@ -287,6 +287,27 @@ impl<'a> Vbios<'a> {
     fn fan_policy_candidates(&self, token: usize) -> Option<Gv100FanPolicyCandidates<'a>> {
         let rows = self.p_v1_rows(token, 0x5c, 4, 33)??;
         Some(Gv100FanPolicyCandidates { rows })
+    }
+
+    /// The channel that the type-1 fan policies name (`_nv013030rm` reads it at
+    /// `0x2b4968`) and its class-0x23 SET row, if GPU device 0 provides it.
+    /// `None` when no policy names a channel, two policies name different ones,
+    /// the channel is outside the driver's group, or a table is not valid
+    /// (stock divergence SD-132).
+    pub fn gv100_fan_policy_channel_row(&self) -> Option<(u8, [u8; THERM_CHANNEL_ENTRY_BYTES])> {
+        let policies = self.gv100_fan_policy_candidates()?;
+        // Every declared type-1 row counts, also one that `candidate_at` refuses or does not reach.
+        let mut named = (policies.rows.iter())
+            .filter(|row| Gv100FanPolicyCandidates::is_type_one(row))
+            .filter_map(|row| row.get(53).copied().filter(|&channel| channel != 0xff));
+        let channel = named.next()?;
+        if usize::from(channel) >= pmu_volt::THERM_CHANNEL_SLOTS || named.any(|n| n != channel) {
+            return None;
+        }
+        let mut row = [0; THERM_CHANNEL_ENTRY_BYTES];
+        self.gv100_gpu_thermal_channels()?
+            .write_group_slot(channel, &mut row)?
+            .then_some((channel, row))
     }
 
     /// Resolves the cooler and any explicit thermal channel at their original
