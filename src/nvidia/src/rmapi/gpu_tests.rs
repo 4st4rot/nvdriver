@@ -14696,10 +14696,10 @@ fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
         0,
         0,
         12,
-        4 << 28,
-        (4 << 16) | 64,
-        (4 << 16) | 64,
-        4, // DDR_MODE = 4 (GDDR5 -> NV2080 RAM_TYPE 0x08)
+        0x221b_0118, // 0x17e480, 2 slices per LTC (stock register trace)
+        0x0002_0080, // 0x14058c, 2 slices per LTC, 128 KiB each
+        0x0002_0080,
+        0x0300_0204, // DDR_MODE = 4 (GDDR5 -> NV2080 RAM_TYPE 0x08)
         0xbadf_0000,
     ];
     let p40 = FbGeometry::from_registers(0x1320_00a1, &p40_words).unwrap();
@@ -14708,7 +14708,7 @@ fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
     assert_eq!(p40.fbp_count, 6);
     assert_eq!(p40.fbp_mask, 0x3f);
     assert_eq!(p40.ltc_count, 12);
-    assert_eq!(p40.lts_count, 48);
+    assert_eq!(p40.lts_count, 24);
     assert_eq!(p40.l2_cache_bytes, 3_145_728);
 
     // GTX 1080 Ti (GP102, 0x132, 1 half-FBPA fused -> 11 subpartitions = 352-bit GDDR5X, 11 LTCs, 2.75 MiB L2).
@@ -15753,6 +15753,123 @@ impl Gp100Subdevice {
         let (rc, reply) = escape_call(&mut self.node, &call, &request, params);
         assert_eq!(rc, 0);
         word(&reply, 28)
+    }
+}
+
+/// Expected replies: stock 580.178.04 `_nv057669rm` executed offline for GM107, GP102 and GV100.
+/// Register words: stock register traces of a Tesla P40 and a Tesla V100. The P40 trace has no
+/// fuse words; 0 (nothing disabled) agrees with its 12 active LTCs (`0x12006c`).
+#[test]
+fn ltc_info_for_fbp_matches_stock_on_maxwell_pascal_and_volta() {
+    use crate::rmapi::{ctrl_ext6::CMD_FB_1328, l2_layout::L2Layout};
+    let ask = |sub: &mut Gp100Subdevice, fbp: u8| {
+        let mut params = std::vec![0u8; 20];
+        params[0] = fbp;
+        let rc = sub.control(CMD_FB_1328, &mut params);
+        (rc, [4, 8, 12, 16].map(|offset| word(&params, offset)))
+    };
+
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    for fbp in 0..8 {
+        assert_eq!(ask(&mut gm107, fbp), (0, [1, 1, 0, 0]), "GM107 {fbp}");
+    }
+
+    for (boot0, pci, fbps, cbc_param, present) in [
+        (0x1320_00a1, 0x1b38_10de, 6, 0x221b_0118, [3, 2, 0xf, 4]),
+        (0x1400_00a1, 0x1db4_10de, 8, 0x401c_0062, [3, 2, 0xff, 8]),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let not_read = (status::NOT_SUPPORTED.0, [0; 4]);
+        assert_eq!(ask(&mut sub, 0), not_read, "{boot0:#x}");
+        let architecture = sub.facts().arch()[0];
+        let read = |fuse_fbp: u32, fuse_ltc_fbp1: u32| {
+            L2Layout::read(architecture, |offset| {
+                Some(match offset {
+                    0x2_2438 => fbps,
+                    0x2_2450 => 2,
+                    0x2_1d38 => fuse_fbp,
+                    0x2_1d74 => fuse_ltc_fbp1,
+                    0x2_1d70..=0x2_1d8c => 0,
+                    0x17_e480 => cbc_param,
+                    _ => panic!("{offset:#x}"),
+                })
+            })
+        };
+        sub.facts().l2_layout = read(0, 0);
+        for fbp in 0..=u8::MAX {
+            let want = if u32::from(fbp) < fbps {
+                present
+            } else {
+                [0; 4]
+            };
+            assert_eq!(ask(&mut sub, fbp), (0, want), "{boot0:#x} {fbp}");
+        }
+        // Fuses set by hand: a disabled LTC keeps the slices, a disabled partition has none.
+        sub.facts().l2_layout = read(0x20, 1);
+        let [_, _, slices, count] = present;
+        assert_eq!(ask(&mut sub, 0), (0, present));
+        assert_eq!(ask(&mut sub, 1), (0, [2, 1, slices, count]));
+        assert_eq!(ask(&mut sub, 5), (0, [3, 2, 0, 0]));
+        assert_eq!(read(0, 0xbadf_1100), None);
+        assert_eq!(read(u32::MAX, 0), None);
+    }
+
+    // GTX 970 (GM204): count and fuse words read on the board, the ones in `mmu::vram`. LTC 0 of
+    // partition 0 is disabled. 0x17e480 was not read there: 2 slices per LTC are set by hand.
+    // The expected masks follow the stock code, which was not executed for this chip.
+    let mut gm204 = Gp100Subdevice::with_chip(0x1240_20a1, 0x13c2_10de);
+    gm204.facts().l2_layout = L2Layout::read(0x120, |offset| {
+        Some(match offset {
+            0x2_2438 => 4,
+            0x2_2450 => 2,
+            0x2_1d70 => 1,
+            0x2_1d38 | 0x2_1d74..=0x2_1d7c => 0,
+            0x17_e480 => 2 << 28,
+            _ => panic!("{offset:#x}"),
+        })
+    });
+    assert_eq!(ask(&mut gm204, 0), (0, [2, 1, 0xf, 4]));
+    for fbp in 1..4 {
+        assert_eq!(ask(&mut gm204, fbp), (0, [3, 2, 0xf, 4]), "GM204 {fbp}");
+    }
+    assert_eq!(ask(&mut gm204, 4), (0, [0; 4]));
+}
+
+/// A PCI read that fails must not count as a fuse word of 0, which means that nothing is disabled.
+#[test]
+fn l2_layout_needs_every_read() {
+    use crate::rmapi::l2_layout::L2Layout;
+    for (architecture, fbps, cbc_param, slices) in [
+        (0x120, 4, 2 << 28, 0xf),
+        (0x130, 6, 0x221b_0118, 0xf),
+        (0x140, 8, 0x401c_0062, 0xff),
+    ] {
+        let read = |failed: Option<u64>| {
+            L2Layout::read(architecture, |offset| {
+                (Some(offset) != failed).then_some(match offset {
+                    0x2_2438 => fbps,
+                    0x2_2450 => 2,
+                    0x17_e480 => cbc_param,
+                    _ => 0,
+                })
+            })
+        };
+        // All fuse words are 0: every partition is complete.
+        let layout = read(None).unwrap();
+        for fbp in 0..fbps as u8 {
+            assert_eq!(
+                layout.partition(fbp),
+                [3, slices],
+                "{architecture:#x} {fbp}"
+            );
+        }
+        let fuses = (0..u64::from(fbps)).map(|fbp| 0x2_1d70 + 4 * fbp);
+        for offset in [0x2_2438, 0x2_2450, 0x17_e480, 0x2_1d38]
+            .into_iter()
+            .chain(fuses)
+        {
+            assert_eq!(read(Some(offset)), None, "{architecture:#x} {offset:#x}");
+        }
     }
 }
 

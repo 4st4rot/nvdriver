@@ -2729,6 +2729,8 @@ pub struct GpuFacts {
     pub gv100_gr_static_info_loaded: bool,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
     pub fb_geo: Option<FbGeometry>,
+    /// L2 layout of each partition, read at activation (`0x20801328`).
+    pub l2_layout: Option<super::l2_layout::L2Layout>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
@@ -3131,6 +3133,7 @@ impl GpuFacts {
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
+            l2_layout: None,
             ecc_enabled: false,
             gv100_ecc_units: None,
             active_nvlink_mask: 0,
@@ -14897,6 +14900,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // The copy-engine registers were never read from the GPU.
                     None => status::NOT_SUPPORTED,
                 }
+            }
+            // `_nv057670rm`: LTC mask and count, slice mask and count of partition `params[0]`.
+            ctrl_ext6::CMD_FB_1328
+                if params.len() >= 20 && matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) =>
+            {
+                let [ltcs, slices] = match (gpu.arch()[0], gpu.l2_layout) {
+                    // GM107 and GM108: constants for every index (`_nv044755rm`, `_nv044746rm`).
+                    (0x110, _) => [1, 0],
+                    (_, Some(layout)) => layout.partition(params[0]),
+                    // Registers not read: stock divergence SD-122.
+                    (_, None) => return status::NOT_SUPPORTED,
+                };
+                put(params, 4, ltcs);
+                put(params, 8, ltcs.count_ones());
+                put(params, 12, slices);
+                put(params, 16, slices.count_ones());
+                status::OK
             }
             // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
             ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {

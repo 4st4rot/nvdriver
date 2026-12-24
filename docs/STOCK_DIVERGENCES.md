@@ -1608,6 +1608,21 @@ a new entry starts at SD-26.
 
 ## RM control translation
 
+### SD-122: the L2 layout query `0x20801328` is refused before activation, and is 0 for a partition that does not exist
+- **Stock:** `_nv057670rm` reads the registers during the query and always answers OK. On Pascal and Volta it gives LTC
+  mask 0 from the chip's largest partition count on (GPU slot `0x420`: 8 on GP100 and GV100, 6 on GP102 and GP104; not
+  established for GP106 to GP108). Below that count, and on GM20x for every number, it uses the fuse word
+  `0x21d70 + 4 * partition`, also when the board has no such partition.
+- **nvdriver:** reads the registers once, at activation. Before that, or when a read fails or gives no answer, GM20x,
+  Pascal and Volta get NOT_SUPPORTED. From the board's own partition count (`0x22438`) on, both masks are 0.
+- **Why:** the control has no register access, and the fuse word of a partition that does not exist is no layout.
+- **Stock's likely reason:** guess: its clients ask only for the partitions that exist.
+- **Suspect it when:** a client gets NOT_SUPPORTED from `0x20801328` on a GPU that is not activated, or a trace shows an
+  LTC mask of stock for a partition above the count.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_FB_1328`), `src/nvidia/src/rmapi/l2_layout.rs` (`L2Layout::partition`),
+  comments `stock divergence SD-122`.
+- **Status:** open.
+
 ### SD-100: the 595/610 clock and power replies are rebuilt from the 580 ones
 - **Stock:** its own driver answers `0x2080_9019` (12,336 B), `0x2080_a0a7` (17,676 B), `0x2080_a613`
   (79,936 B), `0x2080_90b0` (1,056 B) and `0x2080_a0a8` (23,180 B) in the caller's layout (recorded from 595.112.07 on a Quadro RTX 6000).
