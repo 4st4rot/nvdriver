@@ -6557,6 +6557,7 @@ impl LiveEngine {
         }
         self.active = true;
         self.arm_pgraph_irq();
+        self.start_pex_util_counters();
         self.enable_replayable_fault_buffer();
         self.init_scrub_ce(runlists);
         if !use_dynamic_bar1 {
@@ -8888,7 +8889,19 @@ impl LiveEngine {
             self.gr_ctx_vram = ctx_vram;
         }
         self.active = true;
+        self.start_pex_util_counters();
         Ok(())
+    }
+
+    /// Lets the PCIe throughput counters run. A failure does not stop the activation: `0x20801819` then answers
+    /// NOT_SUPPORTED.
+    fn start_pex_util_counters(&self) {
+        nv_rs_core::rmapi::providers::bif::start_pex_util_counters(
+            |register| self.pci_read32_checked(u64::from(register)),
+            |register, value| {
+                let _ = self.pci_write32_checked(u64::from(register), value);
+            },
+        );
     }
 
     /// Configures MIG hardware capability based on GPU architecture family:
@@ -16164,6 +16177,34 @@ mod tests {
             pool.activate(TSG_GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
             Ok(())
         );
+    }
+
+    /// The PMU firmware of stock sets bit 0 of `0x88a44` on GM107 to GV100; the activation does it here.
+    #[test]
+    fn the_activation_starts_the_pcie_throughput_counters() {
+        const CONTROL: u64 = 0x88a44;
+        let writes = |chip: Option<ChipId>, word: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.plain_regs.insert(CONTROL, word));
+            let mut pool = LiveEnginePool::new();
+            if let Some(chip) = chip {
+                let profile = legacy_hal::chip::profile_for_chip(chip);
+                let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+                assert_eq!(active, Ok(()));
+            } else {
+                activate_gv100(&mut pool, &mock, &RmTable::new_in());
+            }
+            pool.clear_and_free();
+            mock.with(|m| m.reg_writes.iter().filter(|w| w.0 == CONTROL).map(|w| w.1).collect::<Vec<_>>())
+        };
+        for chip in [Some(ChipId::Gm107), Some(ChipId::Gm204), Some(ChipId::Gp100), Some(ChipId::Gp104), None] {
+            assert_eq!(writes(chip, 0), [1], "{chip:?}");
+            assert_eq!(writes(chip, 0x100), [0x101], "{chip:?}");
+            // running already, or the read gives a fault word
+            for word in [1, u32::MAX, 0xbadf_5040] {
+                assert_eq!(writes(chip, word), [], "{chip:?} {word:#x}");
+            }
+        }
     }
 
     /// [`open_tsg_on`] for NV2080_ENGINE_TYPE_GR0, on runlist 0.

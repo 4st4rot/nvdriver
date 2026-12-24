@@ -833,20 +833,40 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/providers/bif.rs` (`pex_lane_counters`, comment `stock divergence SD-63`).
 - **Status**: Open.
 
-### SD-69: a PCIe error counter that cannot be read is an error, not OK
+### SD-69: a PCIe counter that cannot be read is an error, not OK
 
 - **Stock:** `_nv057449rm` (580.178.04, `0x20801813`) reads each requested counter through `_nv017519rm` and
   `_nv017518rm`. Their read helper returns a value and no status, so the control returns 0 for each defined counter.
+  `_nv057451rm` (`0x20801819`, PCIe throughput) reads its counters through `_nv017531rm` in the same way.
 - **nvdriver:** `pex_counters` stops at the first read that fails and returns its status. A PRI fault word (`0xbadXXXXX`
   or all ones) gives `NOT_SUPPORTED`, but not for the four lane counters, where all ones can be a count. The fields
-  of the earlier mask bits keep their values.
+  of the earlier mask bits keep their values. `pex_util_counters` has the same rule, and writes nothing after a failed
+  read. A count with bit 31 set can look like a fault word: a throughput count during about 1 GB of traffic, and also
+  a link state count (a stock V100 trace has `0xfc45c11e` in `0x88a50`). A removed GPU gives `INVALID_STATE` (`0x40`).
 - **Why:** the low bits of a PRI fault word look like a count. No recorded reading shows which of these registers exist
   on each GM107 to GV100 chip.
 - **Stock's likely reason:** guess: the register access of stock reports a fault in the log only.
-- **Suspect it when:** `nvidia-smi -q` or an NVML client shows N/A for a PCIe error counter where stock shows a
-  number.
-- **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
+- **Suspect it when:** `nvidia-smi -q` or an NVML client shows N/A for a PCIe error counter or the PCIe throughput where
+  stock shows a number, or "Unknown Error" on a GPU that was removed.
+- **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`, `pex_util_counters`).
 - **Status:** open.
+
+### SD-139: the PCIe throughput counters are started at activation, and are an error while they do not run
+
+- **Stock:** its PMU firmware sets bit 0 of `0x88a44` when it gets a list of counters to sample: read, set the bit, write
+  if the word changed. The images for GM107, GM20x, GP100, GP10x and GV100 have the same code. In a stock GM107 trace all
+  seven counters are 0 while the bit is 0, and count in the later loads, where it is 1. `_nv017531rm` (`0x20801819`) does
+  not look at the bit and answers OK with the counters as they are.
+- **nvdriver:** never sends such a list, also where it runs this firmware (GV100). The activation of a GM107 to GV100
+  GPU without GSP-RM sets the bit in the same way. `0x20801819` gives `NOT_SUPPORTED` and writes nothing while the bit
+  is 0 (a failed read: SD-69).
+- **Why:** a counter that does not run is no measurement of 0 KB/s.
+- **Stock's likely reason:** guess: its firmware always has the counters running when a client asks.
+- **Suspect it when:** `nvidia-smi -q` shows N/A for the PCIe throughput, or a trace of nvdriver shows a write to
+  `0x88a44` that stock's CPU code does not do.
+- **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`start_pex_util_counters`, `pex_util_counters`) and its two callers
+  in `src/nvidia/kernel/rmapi_engine.rs`.
+- **Status:** open. The write was not run on a card.
 
 ## Channel preemption
 

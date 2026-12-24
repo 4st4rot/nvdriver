@@ -319,7 +319,7 @@ pub const CMD_GPU_GET_ENCODER_STATS: u32 = 0x2080_016d;
 pub const CMD_GPU_GET_FBC_STATS: u32 = 0x2080_017b;
 pub const CMD_THERMAL_SYSTEM_EXECUTE_V2: u32 = 0x2080_0513;
 pub const CMD_BUS_GET_PCIE_ERROR_COUNTERS: u32 = 0x2080_1813;
-pub const CMD_BUS_GET_PCIE_THROUGHPUT: u32 = 0x2080_1819;
+pub const CMD_BUS_GET_PEX_UTIL_COUNTERS: u32 = 0x2080_1819;
 pub const CMD_PERF_GET_ENGINE_UTILIZATION: u32 = 0x2080_2087;
 pub const CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS: u32 = 0x2080_a080;
 pub const CMD_PERF_GET_UTILIZATION_V2: u32 = 0x2080_a097;
@@ -514,7 +514,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GPU_GET_FBC_STATS,
     CMD_THERMAL_SYSTEM_EXECUTE_V2,
     CMD_BUS_GET_PCIE_ERROR_COUNTERS,
-    CMD_BUS_GET_PCIE_THROUGHPUT,
+    CMD_BUS_GET_PEX_UTIL_COUNTERS,
     CMD_PERF_GET_ENGINE_UTILIZATION,
     CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS,
     CMD_PERF_GET_UTILIZATION_V2,
@@ -3852,8 +3852,9 @@ fn physical_chip_index_between(gpu: &GpuFacts, first: u32, last: u32) -> bool {
 /// The PEX counter register reader is established only for the subdevice method on
 /// Maxwell1, Maxwell2, Pascal and Volta (GM107..GV100), without GSP-RM. Kepler and
 /// unknown chips have no established register layout, and a GSP-RM GPU gets GSP-RM's
-/// reply. Shared by `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` (`0x20801813`) and
-/// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`).
+/// reply. Shared by `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` (`0x20801813`),
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) and
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS` (`0x20801819`).
 fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
     kind == Kind::Subdevice
         && !gpu.uses_gsp_rm()
@@ -14648,8 +14649,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            // 0x20801819 `_nv057451rm` [A]: NV2080_CTRL_CMD_BUS_GET_PCIE_THROUGHPUT (32 bytes).
-            CMD_BUS_GET_PCIE_THROUGHPUT => {
+            // 0x20801819 `_nv057451rm`: the counters behind nvmlDeviceGetPcieThroughput.
+            CMD_BUS_GET_PEX_UTIL_COUNTERS if pex_counter_reader_established(entry.kind, gpu) => {
+                crate::rmapi::providers::bif::pex_util_counters(
+                    |register| self.engine.read_bar0(entry.gpu_id, register),
+                    params,
+                )
+            }
+            // 0x20801819 where the reader is not established: the zero reply, unchanged.
+            CMD_BUS_GET_PEX_UTIL_COUNTERS => {
                 if params.len() < 32 {
                     return status::INVALID_PARAM_STRUCT;
                 }

@@ -4363,10 +4363,13 @@ fn nvml_client_escapes_and_rm_controls() {
         0x56
     );
     assert_eq!(perr, [0xa5u8; 76]);
-    // 0x20801819 throughput
+    // 0x20801819 PCIe throughput: the same without an engine
     let mut ptp = [0xa5u8; 32];
-    assert_eq!(ctrl(&mut node, CMD_BUS_GET_PCIE_THROUGHPUT, &mut ptp), 0);
-    assert_eq!(&ptp[4..32], &[0u8; 28]);
+    assert_eq!(
+        ctrl(&mut node, CMD_BUS_GET_PEX_UTIL_COUNTERS, &mut ptp),
+        0x56
+    );
+    assert_eq!(ptp, [0xa5u8; 32]);
 
     // 0x20802087, 0x2080a080, 0x2080a097 utilization & throttle reasons
     let mut eutil = [0xa5u8; 12];
@@ -4447,6 +4450,70 @@ fn nvml_client_escapes_and_rm_controls() {
         ctrl(&mut node, CMD_FB_INFO_V2, &mut fb_swizzle),
         status::NOT_SUPPORTED.0
     );
+}
+
+/// `0x20801819` through the control path. The replies are the ones of stock 580.178.04 run offline with these register
+/// values for GM107, GP102 and GV100.
+#[test]
+fn the_pcie_throughput_control_answers_from_the_counters_before_gsp() {
+    use super::{channel::NoEngine, channel_tests::RecordingEngine};
+    const CMD: u32 = CMD_BUS_GET_PEX_UTIL_COUNTERS;
+    let engine = || {
+        let mut engine = RecordingEngine::default();
+        engine.bar0 = [(0x88a44, 1), (0x88a48, 0x8008_901f), (0x88a4c, 0x0013_2a1e)].into();
+        engine
+    };
+    let block = |mask: u8| {
+        let mut params = [0xa5u8; 32];
+        params[..4].copy_from_slice(&[mask, 0, 0, 0]);
+        params
+    };
+    let words = |params: &[u8]| -> [u32; 8] { core::array::from_fn(|i| word(params, 4 * i)) };
+    for (boot0, pci_id) in [
+        (0x1170_00a2, 0x1391_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let at = [owner, subdevice];
+        let mut ask = |engine: &mut RecordingEngine, params: &mut [u8]| {
+            capability_control(&mut node, engine, &call, at, CMD, params, &mut [])
+        };
+        for (mask, tx, rx) in [
+            (1, 0x2172_f918, 0),
+            (2, 0, 0x4adc_8530),
+            (3, 0x2172_f918, 0x4adc_8530),
+        ] {
+            let mut params = block(mask);
+            assert_eq!(ask(&mut engine(), &mut params), 0, "{boot0:#x}");
+            assert_eq!(words(&params), [mask.into(), tx, rx, 0, 0, 0, 0, 0]);
+        }
+        // a register that cannot be read, counters that do not run, a short block and no engine: an error, and
+        // nothing is written
+        let mut params = block(7);
+        assert_eq!(ask(&mut engine(), &mut params), 0x56);
+        assert_eq!(params, block(7));
+        let mut stopped = engine();
+        stopped.bar0.insert(0x88a44, 0);
+        let mut params = block(3);
+        assert_eq!(ask(&mut stopped, &mut params), 0x56);
+        assert_eq!(params, block(3));
+        let mut short = [0xa5u8; 28];
+        assert_eq!(ask(&mut engine(), &mut short), 0x1f);
+        assert_eq!(short, [0xa5; 28]);
+        let none = &mut NoEngine;
+        let rc = capability_control(&mut node, none, &call, at, CMD, &mut params, &mut []);
+        assert_eq!((rc, params), (0x56, block(3)));
+    }
+    // Kepler and a GPU with GSP-RM keep the reply they had
+    for (boot0, pci_id) in [(0x0e40_00a2, 0x1180_10de), (0x1720_00a1, 0x2204_10de)] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let (at, mut params) = ([owner, subdevice], block(3));
+        let mut engine = engine();
+        let rc = capability_control(&mut node, &mut engine, &call, at, CMD, &mut params, &mut []);
+        assert_eq!(rc, 0, "{boot0:#x}");
+        assert_eq!(words(&params), [3, 0, 0, 0, 0, 0, 0, 0]);
+    }
 }
 
 /// Samples, order of the clock reads and statuses of stock 580.178.04 `_nv058659rm`, executed
