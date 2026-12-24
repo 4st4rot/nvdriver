@@ -14849,18 +14849,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             0x80_1c01 => {
+                use crate::rmapi::providers::nvdec_caps;
                 // `_nv012973rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS`, 24 B): requires
                 // `capsTblSize == NV0080_CTRL_NVDEC_CAPS_TBL_SIZE (8)` and non-null `capsTbl`,
                 // then forwards to `0x80_1c02` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2`).
                 if params.len() < 24 || get(params, 0) != 8 || quad(params, 8) == 0 {
                     return status::INVALID_ARGUMENT;
                 }
-                clear(self.nested);
-                if self.nested.len() >= 8 {
-                    self.nested[0] = 0x01;
-                    self.nested[4] = 0x16;
+                let read = |register| self.engine.read_bar0(entry.gpu_id, register);
+                match nvdec_caps::table(gpu, get(params, 16), read) {
+                    Ok(table) => {
+                        clear(self.nested);
+                        if self.nested.len() >= nvdec_caps::TABLE_BYTES {
+                            crate::le::idx::copy(
+                                &mut self.nested[..nvdec_caps::TABLE_BYTES],
+                                &table,
+                            );
+                        }
+                        status::OK
+                    }
+                    Err(status) => status,
                 }
-                status::OK
             }
             0x2080_2002 => {
                 // `_nv012984rm` (`NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO`, 24 B): deprecated v1
@@ -14877,13 +14886,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::NOT_SUPPORTED
             }
+            // `_nv022147rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2`, 12 B): capsTbl[8], instanceId. The answer is for
+            // decoder 0, so instanceId goes back as 0; a refusal writes nothing.
             0x80_1c02 => {
-                clear(params);
-                if params.len() >= 8 {
-                    params[0] = 0x01;
-                    params[4] = 0x16;
+                use crate::rmapi::providers::nvdec_caps;
+                if params.len() < 12 {
+                    return status::INVALID_PARAM_STRUCT;
                 }
-                status::OK
+                let read = |register| self.engine.read_bar0(entry.gpu_id, register);
+                match nvdec_caps::table(gpu, get(params, 8), read) {
+                    Ok(table) => {
+                        clear(params);
+                        crate::le::idx::copy(&mut params[..nvdec_caps::TABLE_BYTES], &table);
+                        status::OK
+                    }
+                    Err(status) => status,
+                }
             }
             0x80_1b01 => {
                 clear(self.nested);

@@ -83,6 +83,8 @@ pub(super) struct RecordingEngine {
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
+    /// The BAR0 registers a control can read; every other one is refused.
+    pub bar0: BTreeMap<u32, u32>,
 }
 
 impl Default for RecordingEngine {
@@ -120,6 +122,7 @@ impl Default for RecordingEngine {
             reused: Vec::new(),
             pinned_userd_block_owner: None,
             instances: 0,
+            bar0: BTreeMap::new(),
         }
     }
 }
@@ -142,6 +145,12 @@ impl RecordingEngine {
 impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
+    }
+    fn read_bar0(&mut self, _: u32, register: u32) -> Result<u32, NvStatus> {
+        self.bar0
+            .get(&register)
+            .copied()
+            .ok_or(status::NOT_SUPPORTED)
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel

@@ -13046,11 +13046,14 @@ fn deprecated_v1_nvdec_get_caps_and_perf_get_level_info_match_580_178_04() {
     ctrl_top[24..28].copy_from_slice(&24u32.to_le_bytes());
     let nested = Node::nested_plan(&ctrl_top, &nvdec_p);
     assert_eq!(nested.map(|n| n.len), Some(8));
+    // the reads of a Tesla V100
+    let mut nvdec = super::channel_tests::RecordingEngine::default();
+    nvdec.bar0 = [(0x2_1500, 0), (0x2_1644, 1), (0x8_5304, 0x16)].into();
     let mut caps_buf = [0xffu8; 8];
     let mut writes = UserWrites::new();
     let rc = node.execute_full(
         &mut NoOs,
-        &mut NoEngine,
+        &mut nvdec,
         &Call {
             caller: c1,
             escape: escape::RM_CONTROL,
@@ -29151,6 +29154,119 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
         control_node: true,
     };
     (node, call, owner, device, subdevice)
+}
+
+/// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100
+/// come from 580.178.04 run offline through the control entry with these register values; the GP104 and GP106 ones
+/// from the disassembly of `_nv018405rm`.
+#[test]
+fn nvdec_caps_come_from_the_decoder_of_the_gpu() {
+    use super::channel::NoEngine;
+    use super::channel_tests::RecordingEngine;
+
+    const GP102: (u32, u32) = (0x1320_00a1, 0x1b38_10de); // Tesla P40
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1391_10de);
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1bb3_10de); // Tesla P4
+    const GP106: (u32, u32) = (0x1360_00a1, 0x1c03_10de); // GTX 1060 6GB
+    const GP106_LAPTOP: (u32, u32) = (0x1360_00a1, 0x1c61_10de);
+    const GM108: (u32, u32) = (0x1180_00a2, 0x1340_10de);
+    let ask = |(boot0, pci): (u32, u32), bar0: &[(u32, u32)], instance: u32| {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, pci);
+        let mut engine = RecordingEngine::default();
+        engine.bar0 = bar0.iter().copied().collect();
+        let mut v2 = [0xaau8; 12];
+        v2[8..12].copy_from_slice(&instance.to_le_bytes());
+        let sent = v2;
+        let handles = [owner, device];
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            handles,
+            0x80_1c02,
+            &mut v2,
+            &mut [],
+        );
+        // the old control gives the same table through its pointer
+        let mut v1 = [0u8; 24];
+        v1[0..4].copy_from_slice(&8u32.to_le_bytes());
+        v1[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        v1[16..20].copy_from_slice(&instance.to_le_bytes());
+        let mut nested = [0xaau8; 8];
+        let old = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            handles,
+            0x80_1c01,
+            &mut v1,
+            &mut nested,
+        );
+        assert_eq!(old, st);
+        if st != 0 {
+            assert_eq!((v2, nested), (sent, [0xaa; 8]), "a refusal writes nothing");
+            return Err(st);
+        }
+        assert_eq!(v2[..8], nested);
+        assert_eq!(v2[8..], [0; 4], "the answer names decoder 0");
+        Ok((v2[0], word(&v2, 4)))
+    };
+    let pascal = |caps: u32| [(0x2_1500, 0), (0x2_1644, 0), (0x8_5304, caps)];
+    assert_eq!(ask(GP102, &pascal(0x2), 0), Ok((0x41, 0x12)));
+    assert_eq!(ask(GP102, &pascal(0x0), 0), Ok((0x41, 0x10)));
+    assert_eq!(ask(GP102, &pascal(0x16), 0), Ok((0x41, 0x16)));
+    let fuses = |a: u32, b: u32| [(0x2_1500, a), (0x2_1644, b), (0x8_5304, 2)];
+    assert_eq!(ask(GP102, &fuses(0, 1), 0), Ok((0x01, 0x12)));
+    assert_eq!(ask(GP102, &fuses(1, 0), 0), Ok((0x40, 0x12)));
+    let gm107 = |a: u32, b: u32| [(0x2_1500, a), (0x2_1218, b), (0x8_4644, 2)];
+    assert_eq!(ask(GM107, &gm107(0, 0), 0), Ok((0x00, 0x2)));
+    assert_eq!(ask(GM107, &gm107(1, 0), 0), Ok((0x01, 0x2)));
+    assert_eq!(ask(GM107, &gm107(0, 1), 0), Ok((0x40, 0x2)));
+    let gv100 = [(0x2_1500, 0), (0x2_1644, 1), (0x8_5304, 0x16)];
+    assert_eq!(ask((0x1400_00a1, 0x1db5_10de), &gv100, 0), Ok((0x01, 0x16)));
+
+    let fused = |a: u32, b: u32| {
+        [
+            (0x2_1500, 0),
+            (0x2_1644, 0),
+            (0x8_5304, 0x16),
+            (0x2_1ea8, a),
+            (0x2_1eac, b),
+        ]
+    };
+    for chip in [GP104, GP106] {
+        assert_eq!(ask(chip, &fused(0, 0), 0), Ok((0x41, 0x16)));
+        assert_eq!(ask(chip, &fused(1, 0), 0), Ok((0x41, 0x02)));
+        assert_eq!(ask(chip, &fused(0, 1), 0), Ok((0x41, 0x02)));
+    }
+    assert_eq!(ask(GP106_LAPTOP, &fused(1, 1), 0), Ok((0x41, 0x16)));
+
+    let refused = Err(status::NOT_SUPPORTED.0);
+    // one decoder; stock takes an index above 7 as 0
+    assert_eq!(ask(GP102, &pascal(2), 1), refused);
+    assert_eq!(ask(GP102, &pascal(2), 7), refused);
+    assert_eq!(ask(GP102, &pascal(2), 8), Ok((0x41, 0x12)));
+    assert_eq!(ask(GM108, &gm107(0, 0), 0), refused);
+    // a decoder held in reset, a dead GPU and a fuse that does not answer are no capabilities
+    assert_eq!(ask(GP102, &pascal(0xbadf_1201), 0), refused);
+    assert_eq!(ask(GP102, &pascal(u32::MAX), 0), refused);
+    assert_eq!(ask(GP102, &fuses(0xbadf_1100, 0), 0), refused);
+    // no running engine
+    let (mut node, call, owner, device, _) = pre_gsp_caps_node(GP102.0, GP102.1);
+    let mut v2 = [0u8; 12];
+    let handles = [owner, device];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        handles,
+        0x80_1c02,
+        &mut v2,
+        &mut [],
+    );
+    assert_eq!((Err(st), v2), (refused, [0; 12]));
+    // a GPU of GSP-RM keeps its answer, and nothing is read for it
+    assert_eq!(ask((0x1720_00a1, 0x2204_10de), &[], 0), Ok((0x01, 0x16)));
 }
 
 #[test]

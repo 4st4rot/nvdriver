@@ -1155,6 +1155,12 @@ pub trait Engine {
         status::NOT_SUPPORTED
     }
 
+    /// A BAR0 register of `gpu` for a control that answers from it. Defaults to `NOT_SUPPORTED`, the answer when no
+    /// engine is active for `gpu`.
+    fn read_bar0(&mut self, _gpu: u32, _register: u32) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
     /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
     /// live. Conservative by default (`true`) so failed unmaps keep backing pinned unless an engine
     /// explicitly confirms page tables are torn down.
