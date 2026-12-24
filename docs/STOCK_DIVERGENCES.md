@@ -378,33 +378,52 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
 
-### SD-108: GA10x page tables of a client VA space are freed only when a free covers their whole 512 MiB region
-- **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) counts the valid, sparse, reserved and hybrid entries of each
-  page-table instance. After an unmap, sparsify or unsparsify it calls `_mmuWalkPdeRelease` on the entries it changed,
-  and that frees every sub-level whose counts reached zero and writes the parent entry invalid (or sparse). A table
-  that holds nothing does not outlive the operation that emptied it.
-- **nvdriver:** keeps no counts (it reads the tables back instead). `unsparsify_range`, which frees a sparse reservation,
-  frees tables only in a 512 MiB region the range covers whole, under a PD0 table in the VA space's list:
-  - Each slot whose Big and Small page tables are in the list is cleared and those tables are freed. A slot that points
-    to a table outside the list keeps it and is unmapped as before.
-  - When every slot was freed that way, the PD0 table is freed too and the 512 MiB entry cleared. One kept slot keeps
-    the PD0 table and the entry.
+### SD-108: GA10x page tables of a client VA space are freed only when the operation itself shows them empty
+- **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) keeps the state of every entry of each page-table instance in
+  CPU memory (`pStateTracker`, `mmuWalkSetEntryState`) and counts its valid, sparse, reserved and hybrid entries. After
+  an unmap, sparsify or unsparsify it calls `_mmuWalkPdeRelease` on the entries it changed, and that frees every
+  sub-level whose counts reached zero and writes the parent entry invalid (or sparse). A table that holds nothing does
+  not outlive the operation that emptied it, unless its entries are reserved: a virtual allocation that is neither lazy
+  nor externally managed pins its page tables (`gvaspaceAlloc` -> `mmuWalkReserveEntries`) until it is freed
+  (`mmuWalkReleaseEntries`).
+- **nvdriver:** keeps no per-entry state; it frees a table only when the operation that changes it writes every entry
+  that could hold something, so it needs no read to know the table is empty. Only tables in the VA space's list are
+  freed; a table outside it is kept and its entries are written as before.
+  - A 2 MiB slot an unmap (`unmap4k_range_opt`, invalid fill) or a sparse free (`unsparsify_range`) covers whole: its
+    Big and Small page tables are freed and the PD0 entry cleared. An unmap that puts sparse entries back keeps them,
+    as stock does (their entries are sparse).
+  - A 512 MiB region such an unmap or free covers whole: when every slot ended up empty, the PD0 table is freed too
+    and the 512 MiB entry cleared. A sparse or kept slot keeps the PD0 table and the entry.
+  - A sparse reservation (`sparsify_range`) over a whole region whose PD0 table holds only empty or sparse slots (left
+    by an earlier free that covered part of the region) writes the 512 MiB entry sparse and frees the table: the end
+    state stock reaches, one operation later.
 
-  The freed tables stay allocated until the caller has flushed FB and invalidated the TLB
-  (`retire_detached_tables`); when that fails they stay allocated until a later sparse free or unmap of the same VA
-  space flushes and invalidates successfully and calls `retire_detached_tables`, or until the VA space is freed.
-  Other paths that flush and invalidate (DMA map and unmap through `sync_dma_vas`) do not retire them, so after a
-  failed invalidation the detached tables count as retained video memory until one of those. Every other table stays until the
-  VA space is destroyed: one emptied by an unmap, one under a region the free only partly covers, and one that is not
-  in the list.
-- **Why:** freeing a table any other time needs to know it is empty. Without counts that means reading all its
-  entries back through BAR1, which costs more than the table saves.
-- **Stock's likely reason:** guess: it keeps video memory free and lets a later reservation over the region be a single entry.
+  Every other table stays until it is next covered that way or the VA space is destroyed: a page table an unmap or
+  free covers only in part (a Small or Big page table with other pages mapped, or a slot at a range's end), and the PD0
+  table of a region the operation covers only in part. Nvdriver reserves no page tables for a virtual allocation
+  (`reserve_page_tables` does nothing), so it frees at the unmap where stock keeps a non-lazy allocation's tables until
+  the allocation is freed.
+
+  Freed tables stay allocated until the caller has flushed FB and invalidated the TLB (`retire_detached_tables`).
+  When that fails they stay allocated until a later sparse reservation or free, unmap, or DMA map or unmap
+  (`sync_dma_vas`) of the same VA space flushes and invalidates successfully and calls `retire_detached_tables`, or
+  until the VA space is freed; until then they count as retained video memory. A context-buffer unmap
+  (`unmap_ctx_bufs`) invalidates without an FB flush and leaves the tables it detached to one of those.
+- **Why:** knowing that a partly covered table is empty needs either its entries read back over BAR1 or a CPU copy
+  of every entry's state. The read costs about 0.75 µs a word in a block: 384 µs for a Small page table or a PD0 table
+  (512 words), 24 µs for a Big page table, against about 6 µs of reads for a 4 KiB unmap today; read at each partial
+  sparse free (about 20,400 regions in the #2526 CTS run), it would add up to about 8 s. A CPU copy would have to be
+  kept right by each of the about 44 places that write a client v2 table, and one that is missed frees a table that
+  still maps pages.
+- **Stock's likely reason:** guess: it keeps video memory free and lets a later reservation over the region be a single
+  entry.
 - **Suspect it when:** kernel-side video memory (`kernel-side video memory: peak, in use at teardown` at unload)
-  grows with a workload that maps and unmaps without freeing its reservations, or a sparse reservation or free over
-  a region that was mapped before is much slower than over a fresh one.
-- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`unsparsify_range`, `release_slot`, `detach_vas_page`,
-  `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
+  grows with a workload that maps and unmaps small ranges without freeing its reservations, or a sparse reservation
+  or free over a region that was mapped in part before is much slower than over a fresh one, or a mapping made again
+  after an unmap fails with `NO_MEMORY` where stock keeps the reserved tables.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`unmap4k_range_opt`, `sparsify_range`, `unsparsify_range`,
+  `release_slot`, `release_pd0`, `detach_vas_page`, `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs`
+  (`sync_dma_vas`, `pre_unmap_memory_dma`, `ga10x_unmap_root`, the sparse reservation and its free).
 - **Status:** open.
 
 ### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
