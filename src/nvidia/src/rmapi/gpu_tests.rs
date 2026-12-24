@@ -1923,17 +1923,13 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
         status::NOT_SUPPORTED.0
     );
 
-    // 4. CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO (0x20803404, _nv057612rm): 2 bytes.
-    let mut ecc = std::vec![0xffu8; 2];
+    // 4. CMD_ECC_GET_REPAIR_STATUS (0x20803404): this GPU has no InfoROM.
+    let mut repair = std::vec![0xaau8; 2];
     assert_eq!(
-        ctrl(
-            &mut node,
-            CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO,
-            &mut ecc
-        ),
-        0
+        ctrl(&mut node, CMD_ECC_GET_REPAIR_STATUS, &mut repair),
+        status::NOT_SUPPORTED.0
     );
-    assert_eq!(ecc, [1, 0]);
+    assert_eq!(repair, [0xaa, 0xaa]);
 
     // 5. CMD_GPU_GET_ID (0x20800142, _nv057815rm): 4-byte GPU ID.
     let mut gpu_id = std::vec![0xffu8; 4];
@@ -15982,6 +15978,38 @@ impl Gp100Subdevice {
         assert_eq!(rc, 0);
         word(&reply, 28)
     }
+}
+
+/// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56
+/// and an unchanged buffer without an InfoROM, OK and two zero bytes with one.
+#[test]
+fn no_repair_is_pending_on_maxwell_pascal_and_volta() {
+    let ask = |sub: &mut Gp100Subdevice, size: usize| {
+        let mut params = std::vec![0xaau8; size];
+        let rc = sub.control(CMD_ECC_GET_REPAIR_STATUS, &mut params);
+        (rc, params)
+    };
+    let refused = (0x56, std::vec![0xaa, 0xaa]);
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(ask(&mut sub, 2), refused, "{pci:#x}");
+        if boot0 == 0x1170_00a2 {
+            sub.facts().props.inforom_valid = true;
+        } else {
+            sub.facts().gp100_inforom = Some(gp100_test_inforom());
+        }
+        assert_eq!(ask(&mut sub, 2), (0, std::vec![0, 0]), "{pci:#x}");
+        let short = (status::INVALID_ARGUMENT.0, std::vec![0xaa]);
+        assert_eq!(ask(&mut sub, 1), short, "{pci:#x}");
+    }
+    // GA102: GSP-RM did not answer, and the kernel side has no answer of its own.
+    let mut gsp = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
+    gsp.facts().props.inforom_valid = true;
+    assert_eq!(ask(&mut gsp, 2), refused);
 }
 
 /// Expected replies: stock 580.178.04 `_nv057669rm` executed offline for GM107, GP102 and GV100.

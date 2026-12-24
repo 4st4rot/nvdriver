@@ -231,7 +231,7 @@ pub const CMD_GPU_SET_COMPUTE_PROHIBITED: u32 = 0x2080_0143;
 pub const CMD_GPU_GET_COMPUTE_PROHIBITED: u32 = 0x2080_0144;
 pub const CMD_GPU_MODIFY_SW_STATE_PERSISTENCE: u32 = 0x80_0287;
 pub const CMD_GPU_QUERY_SW_STATE_PERSISTENCE: u32 = 0x80_0288;
-pub const CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO: u32 = 0x2080_3404;
+pub const CMD_ECC_GET_REPAIR_STATUS: u32 = 0x2080_3404;
 pub const CMD_RC_RELEASE_WATCHDOG_REQUESTS: u32 = 0x2080_220c;
 pub const CMD_RC_SOFT_DISABLE_WATCHDOG: u32 = 0x2080_2210;
 pub const CMD_RC_SET_CLEAN_ERROR_HISTORY: u32 = 0x2080_2211;
@@ -442,7 +442,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GPU_GET_ID,
     CMD_GPU_MODIFY_SW_STATE_PERSISTENCE,
     CMD_GPU_QUERY_SW_STATE_PERSISTENCE,
-    CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO,
+    CMD_ECC_GET_REPAIR_STATUS,
     CMD_RC_RELEASE_WATCHDOG_REQUESTS,
     CMD_RC_SOFT_DISABLE_WATCHDOG,
     CMD_RC_SET_CLEAN_ERROR_HISTORY,
@@ -15129,14 +15129,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 0, u32::from(!gpu.props.sw_state_persistence));
                 status::OK
             }
-            // `_nv057612rm` (`0x20803404`, 2 bytes): clears 2 bytes and returns
-            // `[bEccEnabled, bEccScrubbing]` from ECC object (+0x1f81, +0x1f82).
-            CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO => {
+            // `_nv057612rm` (2 bytes: `bTpcRepairPending`, `bChannelRepairPending`): NOT_SUPPORTED on a
+            // GPU without an InfoROM. With one, both are FALSE on GM107 to GV100: the InfoROM start
+            // (`_nv037147rm`) clears them, and the methods that find or mark a repair do nothing on
+            // these chips. On a GSP-RM GPU only GSP-RM knows the answer.
+            CMD_ECC_GET_REPAIR_STATUS => {
                 if params.len() < 2 {
                     return NvStatus(0x3a);
                 }
-                params[0] = 1; // V100 HBM2 ECC enabled
-                params[1] = 0; // ECC scrubbing inactive
+                let has_inforom = gpu.flash_inforom().is_some() || gpu.props.inforom_valid;
+                if gpu.uses_gsp_rm() || !has_inforom {
+                    return status::NOT_SUPPORTED;
+                }
+                clear(params);
                 status::OK
             }
             // `_nv057812rm` (`0x20800189`, 4 bytes): reads global `_nv029075rm+0x15c` (0 on non-fabric GV100).
