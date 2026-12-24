@@ -3466,6 +3466,15 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
+    /// Shortest TSG timeslice in microseconds that 0xa06c0103 takes: 60 on GP102..GP108, no minimum
+    /// elsewhere. KernelFifo slot 0x130 of 580.178.04, which `_nv040216rm` compares the request
+    /// with (`_nv040409rm` returns 60, `_nv040408rm` 0).
+    pub fn min_timeslice_us(&self) -> u64 {
+        match self.arch() {
+            [0x130, 2 | 4 | 6 | 7 | 8, _] => 60,
+            _ => 0,
+        }
+    }
     /// Boards whose board-info, image and object-version queries are answered from the InfoROM
     /// flash file system: the Tesla P100 PCIe 16 GB and GV100. Stock 580.178.04 runs the same
     /// handlers for both chips (chip HAL 0x1d and 0x23: `_nv037280rm`, `_nv037086rm`,
@@ -11423,9 +11432,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .schedule(&mut *self.engine, &view, client, handle, params)
                 }
                 (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
-                    classes
-                        .channels
-                        .set_timeslice(&mut *self.engine, client, handle, params)
+                    let minimum = device
+                        .and_then(|device| self.gpus.facts(device.gpu_id))
+                        .map_or(0, GpuFacts::min_timeslice_us);
+                    if params.len() >= 8 && quad(params, 0) < minimum {
+                        // Refused before anything changes: the group keeps its slice.
+                        status::NOT_SUPPORTED
+                    } else {
+                        classes
+                            .channels
+                            .set_timeslice(&mut *self.engine, client, handle, params)
+                    }
                 }
                 (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
                     classes

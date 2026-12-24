@@ -5844,6 +5844,76 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
     }
 }
 
+/// 0xa06c0103 on GP102..GP108 answers 0x56 below 60 us and leaves the group alone; the GP100, GV100
+/// and Maxwell take any value (580.178.04 `_nv040216rm`, KernelFifo slot 0x130).
+#[test]
+fn timeslice_minimum_on_gp102_to_gp108() {
+    for (boot0, device_id, minimum) in [
+        (0x1320_00a1, 0x1b06_10de, true),
+        (0x1340_00a1, 0x1b80_10de, true),
+        (0x1360_00a1, 0x1c03_10de, true),
+        (0x1370_00a1, 0x1c82_10de, true),
+        (0x1380_00a1, 0x1d01_10de, true),
+        (0x1300_00a1, 0x15f8_10de, false),
+        (0x1400_00a1, 0x1db4_10de, false),
+        (0x1170_00a2, 0x1380_10de, false),
+    ] {
+        for running in [false, true] {
+            let mut world = World::bare();
+            let mut facts = GpuFacts::new(boot0, device_id, 0x0000_10de, boot0 as u8);
+            facts.video = v100().facts.unwrap().video;
+            world.node.gpus.set_facts(GPU, facts).unwrap();
+            let client = world.client;
+            world.populate(client);
+            world.compute_group(TSG, SHARE);
+            if running {
+                let class = match boot0 >> 24 {
+                    0x11 => channel::CLASS_CHANNEL_MAXWELL,
+                    0x13 => channel::CLASS_CHANNEL_PASCAL,
+                    _ => channel::CLASS_CHANNEL,
+                };
+                let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+                if class != channel::CLASS_CHANNEL {
+                    params.userd = 0;
+                    params.userd_offset = 0;
+                }
+                assert_eq!(
+                    world.alloc(TSG, CH0, class, &params.bytes()).0,
+                    0,
+                    "{boot0:#x}"
+                );
+                let channels = &mut world.node.classes.channels;
+                channels.set_context_bound(client, CH0, true);
+                assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+            }
+            let slice = |world: &World| {
+                let group = world.node.classes.channels.group(client, TSG);
+                group.unwrap().timeslice_us
+            };
+            assert_eq!(slice(&world), 1024, "{boot0:#x}");
+            for us in [1024u64, 60, 0, 59] {
+                let before = slice(&world);
+                world.engine.take();
+                let rc = world
+                    .control(TSG, channel::CMD_SET_TIMESLICE, &us.to_le_bytes())
+                    .0;
+                let steps = world.engine.take();
+                if minimum && us < 60 {
+                    assert_eq!(
+                        (rc, slice(&world)),
+                        (status::NOT_SUPPORTED.0, before),
+                        "{boot0:#x} {us}"
+                    );
+                    assert!(steps.is_empty(), "{boot0:#x} {us} {steps:?}");
+                } else {
+                    assert_eq!((rc, slice(&world)), (0, us), "{boot0:#x} {us}");
+                    assert_eq!(!steps.is_empty(), running, "{boot0:#x} {us} {steps:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn gp102_channel_zero_maps_userd_with_default_flags() {
     let mut world = World::bare();
