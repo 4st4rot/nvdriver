@@ -6694,6 +6694,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over `Kind::Device` entries keyed by `(client, 0)`.
     device_by_client_index: HandleIndex<A>,
     devices_live: usize,
+    /// Live `Kind::ContextDma` entries: with none, a free need not look for one naming its memory.
+    ctxdmas_live: usize,
     entry_ids: ObjectIdentities<A>,
     spaces: Slab<SpaceEntry, 0, A>,
     /// O(1) chained hash index over `spaces` keyed by `(client, handle)`.
@@ -6718,6 +6720,10 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over `dma_maps` with `client != 0 && dma != 0`, keyed by `(client, dma)`.
     dma_maps_by_dma: HandleIndex<A>,
     dma_maps_dma_live: usize,
+    /// O(1) chained hash indexes over `dma_maps` keyed by `(client, memory)` and `(client, resolved_mem)`: with
+    /// `dma_maps_by_dma` they answer [`Self::dma_maps_active_may_ref`] exactly.
+    dma_maps_by_memory: HandleIndex<A>,
+    dma_maps_by_resolved: HandleIndex<A>,
     /// Count of live `dma_maps` with `space_pdb != 0 && space_id == 0`.
     dma_maps_nosid_pdb_live: usize,
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
@@ -6847,6 +6853,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
             devices_live: 0,
+            ctxdmas_live: 0,
             entry_ids: ObjectIdentities::new(),
             spaces: Slab::new(),
             space_index: HandleIndex::new(),
@@ -6866,6 +6873,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps_by_pdb: HandleIndex::new(),
             dma_maps_pdb_live: 0,
             dma_maps_by_dma: HandleIndex::new(),
+            dma_maps_by_memory: HandleIndex::new(),
+            dma_maps_by_resolved: HandleIndex::new(),
             dma_maps_dma_live: 0,
             dma_maps_nosid_pdb_live: 0,
             user_shared_data_polls: Slab::new(),
@@ -8268,6 +8277,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.entry_ids.assign(slot)?;
         self.entries[slot] = Some(entry);
         self.entry_index.insert(entry.client, entry.handle, slot);
+        if entry.kind == Kind::ContextDma {
+            self.ctxdmas_live += 1;
+        }
         if entry.kind == Kind::Device {
             self.device_by_client_index.insert(entry.client, 0, slot);
             self.devices_live += 1;
@@ -8661,6 +8673,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         self.dma_maps_by_dma.insert(rec.client, rec.dma, idx);
         self.dma_maps_dma_live += 1;
+        // a handle of 0 is never asked about ([`Self::dma_maps_active_may_ref`])
+        if rec.memory != 0 {
+            self.dma_maps_by_memory.insert(rec.client, rec.memory, idx);
+        }
+        if rec.resolved_mem != 0 {
+            self.dma_maps_by_resolved
+                .insert(rec.client, rec.resolved_mem, idx);
+        }
         if rec.pending_cleanup {
             self.dma_maps_pending += 1;
             return;
@@ -8700,6 +8720,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         self.dma_maps_by_dma.remove(rec.client, rec.dma, idx);
         self.dma_maps_dma_live = self.dma_maps_dma_live.saturating_sub(1);
+        // a handle of 0 is never asked about ([`Self::dma_maps_active_may_ref`])
+        if rec.memory != 0 {
+            self.dma_maps_by_memory.remove(rec.client, rec.memory, idx);
+        }
+        if rec.resolved_mem != 0 {
+            self.dma_maps_by_resolved
+                .remove(rec.client, rec.resolved_mem, idx);
+        }
         if rec.pending_cleanup {
             self.dma_maps_pending = self.dma_maps_pending.saturating_sub(1);
             return;
@@ -9128,7 +9156,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if self.dma_map_refs_disabled || self.dma_map_ref_buckets.len() != DMA_MAP_REF_BUCKETS {
             return true;
         }
-        self.dma_map_ref_buckets[Self::dma_map_ref_bucket(client, handle)] > 0
+        if self.dma_map_ref_buckets[Self::dma_map_ref_bucket(client, handle)] == 0 {
+            return false;
+        }
+        // The 1024 counters are all non-zero once a few thousand mappings live (every allocation of a Vulkan heap is
+        // mapped), and each free then scanned every record. The indexes say whether a live record names the handle.
+        let (by_dma, by_memory, by_resolved) = (
+            &self.dma_maps_by_dma,
+            &self.dma_maps_by_memory,
+            &self.dma_maps_by_resolved,
+        );
+        if !(by_dma.is_active() && by_memory.is_active() && by_resolved.is_active()) {
+            return true;
+        }
+        let names = |slot: usize| {
+            self.dma_maps[slot].is_some_and(|rec| {
+                !rec.pending_cleanup
+                    && rec.client == client
+                    && (rec.dma == handle || rec.memory == handle || rec.resolved_mem == handle)
+            })
+        };
+        by_dma.find(client, handle, names).is_some()
+            || by_memory.find(client, handle, names).is_some()
+            || by_resolved.find(client, handle, names).is_some()
     }
 
     /// Reserves a `dma_maps` slot for `(client, dma, memory, va)` before modifying page tables.
@@ -9646,6 +9696,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
         self.remove(client, handle)
     }
+    /// Takes `entry`, just cleared from `entries[slot]`, out of the indexes and counts [`Self::insert_entry`] put
+    /// it in.
+    fn unindex_entry(&mut self, slot: usize, entry: &Entry) {
+        self.entry_index.remove(entry.client, entry.handle, slot);
+        if entry.kind == Kind::ContextDma {
+            self.ctxdmas_live = self.ctxdmas_live.saturating_sub(1);
+        }
+        if entry.kind == Kind::Device {
+            self.device_by_client_index.remove(entry.client, 0, slot);
+            self.devices_live = self.devices_live.saturating_sub(1);
+        }
+    }
     pub fn has_client_gpu_backing_ref(&self, client: u32, gpu_id: u32) -> bool {
         if client == 0 || gpu_id == 0 || self.dma_maps_live == 0 {
             return false;
@@ -9698,11 +9760,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             if let Some(entry) = self.entries[idx] {
                 if entry.client == client {
                     let _ = self.entries.clear_slot(idx);
-                    self.entry_index.remove(entry.client, entry.handle, idx);
-                    if entry.kind == Kind::Device {
-                        self.device_by_client_index.remove(entry.client, 0, idx);
-                        self.devices_live = self.devices_live.saturating_sub(1);
-                    }
+                    self.unindex_entry(idx, &entry);
                 }
             }
         }
@@ -9723,11 +9781,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             if let Some(entry) = self.entries[idx] {
                 if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
                     let _ = self.entries.clear_slot(idx);
-                    self.entry_index.remove(entry.client, entry.handle, idx);
-                    if entry.kind == Kind::Device {
-                        self.device_by_client_index.remove(entry.client, 0, idx);
-                        self.devices_live = self.devices_live.saturating_sub(1);
-                    }
+                    self.unindex_entry(idx, &entry);
                     let (c, h) = (entry.client, entry.handle);
                     while let Some(s_slot) = self.space_slot(c, h) {
                         let _ = self.clear_space_slot(s_slot);
@@ -9739,11 +9793,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
         let entry = self.entry_slot(client, handle).and_then(|slot| {
             let entry = self.entries.clear_slot(slot)?;
-            self.entry_index.remove(client, handle, slot);
-            if entry.kind == Kind::Device {
-                self.device_by_client_index.remove(client, 0, slot);
-                self.devices_live = self.devices_live.saturating_sub(1);
-            }
+            self.unindex_entry(slot, &entry);
             Some(entry)
         });
         if entry.is_none_or(|e| e.kind != Kind::Memory) {
@@ -13221,6 +13271,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             0
         };
         if memory_id != 0
+            && self.classes.ctxdmas_live != 0
             && self.classes.entries().any(|entry| {
                 entry.kind == Kind::ContextDma
                     && entry.client == client
