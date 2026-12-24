@@ -681,8 +681,6 @@ case $PROBE_LINE in
   *' class=physical') PROBE_CLASS=physical ;;
   *' class=virtual') PROBE_CLASS=virtual ;;
 esac
-PROBE_CONNECTOR=${PROBE_LINE#CONNECTOR }
-PROBE_CONNECTOR=${PROBE_CONNECTOR%% *}
 say "PROBE ${PROBE_LINE#CONNECTOR }"
 say "PROBE_CLASS $PROBE_CLASS"
 
