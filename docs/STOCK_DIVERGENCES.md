@@ -1721,6 +1721,17 @@ a new entry starts at SD-26.
 
 ## RM control translation
 
+### SD-133: the revision in the GPU part number comes from `PMC_BOOT_0`, not `PMC_BOOT_42`
+- **Stock:** `_nv030823rm` takes the major and minor revision from `PMC_BOOT_42` (`0xa00`, bits 19:16 and 15:12) when
+  the adapter is initialised. `0x208001a4` (`_nv030456rm`) returns them.
+- **nvdriver:** without GSP-RM it takes them from `PMC_BOOT_0` bits 7:4 and 3:0, which it already has.
+- **Why:** no second register read is needed. Both registers have the same revision in every register trace that has
+  them: GK208B B1 (`0xb060b0b1`, `0x106b100b`), GM107 A2, GP102 A1 and GV100 A1. Other chips were not compared.
+- **Stock's likely reason:** guess: `PMC_BOOT_42` is where it takes the whole chip id from.
+- **Suspect it when:** the last part of the GPU part number in `nvidia-smi -q` differs from stock.
+- **Code:** `part_revision` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
+
 ### SD-122: the L2 layout query `0x20801328` is refused before activation, and is 0 for a partition that does not exist
 - **Stock:** `_nv057670rm` reads the registers during the query and always answers OK. On Pascal and Volta it gives LTC
   mask 0 from the chip's largest partition count on (GPU slot `0x420`: 8 on GP100 and GV100, 6 on GP102 and GP104; not
