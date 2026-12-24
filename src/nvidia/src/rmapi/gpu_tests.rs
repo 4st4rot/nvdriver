@@ -16013,6 +16013,7 @@ fn ltc_info_for_fbp_matches_stock_on_maxwell_pascal_and_volta() {
                     0x2_2450 => 2,
                     0x2_1d38 => fuse_fbp,
                     0x2_1d74 => fuse_ltc_fbp1,
+                    0x2_1c14 | 0x2_243c | 0x2_2458 => u32::MAX, // FBPAs: no part of this reply
                     0x2_1d70..=0x2_1d8c => 0,
                     0x17_e480 => cbc_param,
                     _ => panic!("{offset:#x}"),
@@ -16048,6 +16049,7 @@ fn ltc_info_for_fbp_matches_stock_on_maxwell_pascal_and_volta() {
             0x2_2450 => 2,
             0x2_1d70 => 1,
             0x2_1d38 | 0x2_1d74..=0x2_1d7c => 0,
+            0x2_1c14 | 0x2_243c | 0x2_2458 => u32::MAX, // FBPAs: no part of this reply
             0x17_e480 => 2 << 28,
             _ => panic!("{offset:#x}"),
         })
@@ -16094,6 +16096,157 @@ fn l2_layout_needs_every_read() {
         {
             assert_eq!(read(Some(offset)), None, "{architecture:#x} {offset:#x}");
         }
+    }
+}
+
+/// Expected replies: stock 580.178.04 `_nv057664rm` executed offline for GM107, GP102 and GV100,
+/// types 1 to 5 as one batch. The count registers are those of the P40 and V100 traces. The V100
+/// fuse words are 0 in its trace too. The P40 trace has no fuse read (`0x21c14`, `0x21d38`,
+/// `0x21d70`): its words, and those of the disabled parts on both chips, are set by hand.
+#[test]
+fn fs_info_matches_stock_on_maxwell_pascal_and_volta() {
+    use crate::rmapi::{ctrl_ext6::CMD_FB_1346, l2_layout::L2Layout};
+    const UNSUPPORTED: u32 = 0x56;
+    // Sends queries of (type, partition); each reply is the status, the u32 mask and the u64 mask.
+    let ask = |sub: &mut Gp100Subdevice, queries: &[(u16, u32)]| {
+        let mut params = std::vec![0xa5u8; 3848];
+        params[..2].copy_from_slice(&(queries.len() as u16).to_le_bytes());
+        // The block holds 120 queries; a larger count is refused before a query is read.
+        let held = queries.len().min(0x78);
+        for (i, (kind, fbp)) in queries[..held].iter().enumerate() {
+            let at = 8 + 0x20 * i;
+            params[at..at + 2].copy_from_slice(&kind.to_le_bytes());
+            params[at + 8..at + 12].copy_from_slice(&fbp.to_le_bytes());
+        }
+        let rc = sub.control(CMD_FB_1346, &mut params);
+        let reply = |i| [4, 0xc, 0x10].map(|field| word(&params, 8 + 0x20 * i + field));
+        (rc, (0..held).map(reply).collect::<Vec<_>>())
+    };
+    const KEPT: u32 = 0xa5a5_a5a5;
+    let batch = |fbp| [1, 2, 3, 4, 5].map(|kind| (kind, fbp));
+    let masks = |fbps, [ltcs, slices, fbpas]: [u32; 3]| {
+        let mask = |mask| [0, mask, KEPT];
+        [
+            [0, KEPT, fbps],
+            mask(ltcs),
+            mask(slices),
+            mask(fbpas),
+            mask(ltcs),
+        ]
+    };
+
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    for fbp in [0, 1, 5, 7] {
+        let want = masks(0, [1, 0, 0]);
+        assert_eq!(ask(&mut gm107, &batch(fbp)), (0, want.to_vec()), "{fbp}");
+    }
+
+    for (boot0, pci, fbps, fbpas, cbc_param, all, present) in [
+        (
+            0x1320_00a1,
+            0x1b38_10de,
+            6,
+            1,
+            0x221b_0118,
+            0x3f,
+            [3, 0xf, 1],
+        ),
+        (
+            0x1400_00a1,
+            0x1db4_10de,
+            8,
+            2,
+            0x401c_0062,
+            0xff,
+            [3, 0xff, 3],
+        ),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(ask(&mut sub, &batch(0)).0, UNSUPPORTED, "not read yet");
+        assert_eq!(ask(&mut sub, &[]).0, 0x10006);
+        assert_eq!(ask(&mut sub, &[(1, 0); 0x79]).0, status::INVALID_ARGUMENT.0);
+        let architecture = sub.facts().arch()[0];
+        let read = |fuse_fbp: u32, fuse_ltc_fbp0: u32| {
+            L2Layout::read(architecture, |offset| {
+                Some(match offset {
+                    0x2_2438 => fbps,
+                    0x2_243c => fbps * fbpas,
+                    0x2_2458 => fbpas,
+                    0x2_2450 => 2,
+                    0x2_1d38 => fuse_fbp,
+                    0x2_1d70 => fuse_ltc_fbp0,
+                    0x2_1c14 | 0x2_1d74..=0x2_1d8c => 0,
+                    0x17_e480 => cbc_param,
+                    _ => panic!("{offset:#x}"),
+                })
+            })
+        };
+        let [ltcs, slices, fbpa_mask] = present;
+        for (fuse_fbp, fuse_ltc, fbp, fbp_mask, want) in [
+            (0, 0, 0, all, present),
+            (0, 0, 5, all, present),
+            (0x20, 0, 5, all & !0x20, [ltcs, 0, fbpa_mask]),
+            (0x20, 0, 0, all & !0x20, present),
+            (0, 2, 0, all, [1, slices, fbpa_mask]),
+            (0, 2, 1, all, present),
+            // Stock uses only the low byte of the partition.
+            (0, 2, 0x100, all, [1, slices, fbpa_mask]),
+        ] {
+            sub.facts().l2_layout = read(fuse_fbp, fuse_ltc);
+            assert_eq!(
+                ask(&mut sub, &batch(fbp)),
+                (0, masks(fbp_mask, want).to_vec()),
+                "{boot0:#x} {fuse_fbp:#x} {fuse_ltc:#x} {fbp}"
+            );
+        }
+        // A batch of the largest size, and the two counts that stock refuses.
+        let (rc, replies) = ask(&mut sub, &[(1, 0); 0x78]);
+        assert_eq!((rc, replies[0x77]), (0, [0, KEPT, all]));
+        assert_eq!(ask(&mut sub, &[]).0, 0x10006);
+        assert_eq!(ask(&mut sub, &[(1, 0); 0x79]).0, status::INVALID_ARGUMENT.0);
+    }
+
+    // The other types, executed on GM107 and GP102. A type that fails does not stop the batch,
+    // but 0xf does.
+    let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    let read = |failed: u64| {
+        L2Layout::read(0x130, |offset| {
+            (offset != failed).then_some(match offset {
+                0x2_2438 | 0x2_243c => 6,
+                0x2_2450 => 2,
+                0x2_2458 => 1,
+                0x17_e480 => 0x221b_0118,
+                _ => 0,
+            })
+        })
+    };
+    gp102.facts().l2_layout = read(0);
+    for sub in [&mut gm107, &mut gp102] {
+        let refused = [0, 7, 0x13, 6, 8, 9, 0x10, 0xa, 0xc, 0x12].map(|kind| (kind, 0));
+        let (rc, replies) = ask(sub, &refused);
+        assert_eq!((rc, replies[9]), (0, [0, KEPT, 1]));
+        for (i, want) in [KEPT, KEPT, KEPT, 0, 0, 0, 0].into_iter().enumerate() {
+            assert_eq!(replies[i], [UNSUPPORTED, KEPT, want], "{:?}", refused[i]);
+        }
+        assert_eq!([replies[7][0], replies[8][0]], [0x40; 2]);
+        assert_eq!(ask(sub, &[(1, 0), (0xf, 0), (1, 0)]).0, UNSUPPORTED);
+    }
+    // Partition 7 does not exist: stock gives 0 here too (executed), from its chip maximum of 6.
+    assert_eq!(
+        ask(&mut gp102, &batch(7)),
+        (0, masks(0x3f, [0; 3]).to_vec())
+    );
+
+    // A failed read of an FBPA register refuses type 4 only.
+    for offset in [0x2_243c, 0x2_2458, 0x2_1c14] {
+        gp102.facts().l2_layout = read(offset);
+        let mut want = masks(0x3f, [3, 0xf, KEPT]);
+        want[3][0] = UNSUPPORTED;
+        assert_eq!(
+            ask(&mut gp102, &batch(0)),
+            (0, want.to_vec()),
+            "{offset:#x}"
+        );
     }
 }
 

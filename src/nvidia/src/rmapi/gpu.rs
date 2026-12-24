@@ -14965,6 +14965,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 16, slices.count_ones());
                 status::OK
             }
+            ctrl_ext6::CMD_FB_1346
+                if params.len() >= 8 && matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) =>
+            {
+                // A count that stock refuses gets its own answer from `fs_info`.
+                let queries = matches!(get(params, 0) as u16, 1..=0x78);
+                if queries && gpu.arch()[0] != 0x110 && gpu.l2_layout.is_none() {
+                    return status::NOT_SUPPORTED;
+                }
+                super::l2_layout::fs_info(gpu.is_gv100(), gpu.l2_layout.as_ref(), params)
+            }
             // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
             ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
                 // A kernel caller can send a count without a list here: the reply is the count.
