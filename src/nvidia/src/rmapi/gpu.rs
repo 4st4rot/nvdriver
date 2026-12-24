@@ -14867,12 +14867,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
                 }
-                if method.id == ctrl_ext3::CMD_GPU_0123 {
-                    let refused = kernel_ce::engines_v1_request(params);
-                    if refused != status::OK {
-                        return refused;
-                    }
-                }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {
                         kernel_ce::engines_for_arch(arch, stage, params)
@@ -14888,10 +14882,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
             ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
+                // A kernel caller can send a count without a list here: the reply is the count.
                 let (capacity, list) = (get(params, 4), quad(params, 8));
-                if crate::rmapi::abi::embedded_words_refused(capacity, list) {
-                    return status::INVALID_ARGUMENT;
-                }
                 let Some(descriptor) = kernel_ce::engine_descriptor(get(params, 0)) else {
                     return status::INVALID_ARGUMENT;
                 };

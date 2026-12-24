@@ -17,6 +17,7 @@ use crate::rmapi::client::{self, ShareList, SharePolicy, SystemView, UserWrites}
 use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::ctrl_ext10;
+use crate::rmapi::ctrl_ext3;
 use crate::rmapi::ctrl_ext4;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
@@ -2872,6 +2873,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && ctrl_ext10::nvenc_update_info_entries(params).is_none()
         {
             return status::INVALID_ARGUMENT;
+        }
+        // It checks the lists of these two at the same place, for the same callers.
+        let count = match request.cmd {
+            ctrl_ext3::CMD_GPU_0123 => Some(0),
+            ctrl_ext3::CMD_GPU_0124 => Some(4),
+            _ => None,
+        };
+        if let (Some(count), 16) = (count, params.len()) {
+            let count = crate::le::idx::u32(params, count);
+            let list = crate::le::idx::u64(params, 8);
+            let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
+                // stock divergence SD-124: `Node::nested_plan` does not map a longer list.
+                list != 0 && count > abi::EMBEDDED_WORDS_MAX
+            } else {
+                abi::embedded_words_refused(count, list)
+            };
+            if refused {
+                return status::INVALID_ARGUMENT;
+            }
         }
         let object = match self.control_target(request.client, request.object) {
             Ok(object) => object,

@@ -29788,6 +29788,109 @@ fn nvenc_sw_session_update_info_skips_the_pairing_check_for_kernel_callers() {
     }
 }
 
+/// `embeddedParamCopyIn` also returns first for a kernel caller of `0x20800123` and `0x20800124`.
+/// What it refuses for a user reaches the control, which looks at the list pointer. A list above
+/// 1 MiB stays refused for both (SD-124).
+#[test]
+fn engine_and_class_lists_skip_the_pairing_check_for_kernel_callers() {
+    use super::ctrl_ext3::{CMD_GPU_0123 as ENGINES, CMD_GPU_0124 as CLASSES};
+    const BAD: u32 = 0xbadf_1000;
+    const LIST: u64 = 0x2000;
+    const SHARED: u32 = 1 << 30;
+    // GP102 (Tesla P40): ten engines, five classes on the graphics engine, none on engine type 2.
+    let mut registers = [BAD; super::node::ATTACH_REGISTERS.len()];
+    registers[..6].copy_from_slice(&[8, 1, 2, 3, 0xf, 0xf]);
+    registers[11..13].copy_from_slice(&[SHARED | 2, SHARED | 3]);
+    let (ok, refused) = (status::OK, status::INVALID_ARGUMENT);
+    let (small, short) = (status::BUFFER_TOO_SMALL, status::INVALID_PARAM_STRUCT);
+    // Control, engine type, count, list, then status and count for a user and for the kernel.
+    for (cmd, engine, count, list, user, kernel) in [
+        (ENGINES, 0, 64, 0, (refused, 64), (ok, 10)),
+        (ENGINES, 0, u32::MAX, 0, (refused, u32::MAX), (ok, 10)),
+        (ENGINES, 0, 0, LIST, (refused, 0), (small, 0)),
+        (CLASSES, 1, 64, 0, (refused, 64), (ok, 5)),
+        (CLASSES, 1, u32::MAX, 0, (refused, u32::MAX), (ok, 5)),
+        (CLASSES, 1, 0, LIST, (refused, 0), (short, 0)),
+        (CLASSES, 2, 0, LIST, (refused, 0), (ok, 0)),
+        // The same for both.
+        (ENGINES, 0, 0, 0, (ok, 10), (ok, 10)),
+        (ENGINES, 0, 9, LIST, (small, 9), (small, 9)),
+        (ENGINES, 0, 10, LIST, (ok, 10), (ok, 10)),
+        (
+            ENGINES,
+            0,
+            0x4_0001,
+            LIST,
+            (refused, 0x4_0001),
+            (refused, 0x4_0001),
+        ),
+        (CLASSES, 1, 0, 0, (ok, 5), (ok, 5)),
+        (CLASSES, 1, 5, LIST, (ok, 5), (ok, 5)),
+        (
+            CLASSES,
+            1,
+            0x4_0001,
+            LIST,
+            (refused, 0x4_0001),
+            (refused, 0x4_0001),
+        ),
+    ] {
+        for (owner, expected) in [(super::server::KERNEL_MODESET_OWNER, kernel), (1, user)] {
+            let mut node = Box::new(Node::new());
+            let mut gpu = v100(0);
+            gpu.card.pci_info.device_id = 0x1b38;
+            gpu.facts = Some(GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x10de, 0xa1));
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(0).unwrap();
+            node.gpu_attach_registers(0, &registers).unwrap();
+            let mut who = caller(0, true, 1);
+            who.owner = owner;
+            let client = root(&mut node, &who);
+            let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+            assert_eq!(rc, 0);
+            let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(rc, 0);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let at = if cmd == ENGINES { 0 } else { 4 };
+            let mut run = |object: u32| {
+                let mut params = [0u8; 16];
+                params[..4].copy_from_slice(&u32::to_le_bytes(engine));
+                params[at..at + 4].copy_from_slice(&u32::to_le_bytes(count));
+                params[8..].copy_from_slice(&u64::to_le_bytes(list));
+                let mut top = [0u8; 32];
+                top[8..12].copy_from_slice(&cmd.to_le_bytes());
+                let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+                let mut nested = std::vec![0xa5u8; len];
+                let status = capability_control(
+                    &mut node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [client, object],
+                    cmd,
+                    &mut params,
+                    &mut nested,
+                );
+                let written = nested.iter().any(|&byte| byte != 0xa5);
+                assert_eq!(written, status == 0 && len != 0);
+                (nv_rs_abi::NvStatus(status), word(&params, at))
+            };
+            let what = std::format!("{owner:#x}: {cmd:#x} type {engine}, {count:#x} at {list:#x}");
+            assert_eq!(run(subdevice), expected, "{what}");
+            // The check comes before the object lookup.
+            let missing = if expected.0 == refused {
+                refused
+            } else {
+                status::OBJECT_NOT_FOUND
+            };
+            assert_eq!(run(0xbad).0, missing, "{what}");
+        }
+    }
+}
+
 /// Stock copies UPDATE_INFO's timestampBuffer in before the handler and out after it
 /// (`embeddedParamCopyIn`), so the adapter is given the same plan; V2's buffer is inline.
 #[test]

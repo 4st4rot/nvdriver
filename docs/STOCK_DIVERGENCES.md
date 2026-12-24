@@ -1593,3 +1593,17 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`widen_records`, `decode_single_reply`).
 
 - **Status:** open.
+
+### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
+- **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
+  lists of `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
+- **nvdriver:** `INVALID_ARGUMENT` for a kernel caller too. On Turing and later `0x20800123` also still refuses a
+  count without a list and a list without a count from a kernel caller, because the GSP-RM route answers it before
+  the server and does not know the caller.
+- **Why:** the plan of the list copy does not know the caller. A plan for a longer list would give a user with a bad
+  pointer a copy fault in place of `INVALID_ARGUMENT`.
+- **Stock's likely reason:** not applicable: it trusts kernel callers.
+- **Suspect it when:** a kernel client gets status `0x1f` from one of these two controls.
+- **Code:** `src/nvidia/src/rmapi/server.rs` (`control_with_version`), `src/nvidia/src/rmapi/node.rs`
+  (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
+- **Status:** open.
