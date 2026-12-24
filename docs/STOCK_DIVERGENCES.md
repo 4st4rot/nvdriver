@@ -1644,9 +1644,9 @@ a new entry starts at SD-26.
   `OBD`, `OEM`, `ROM` on the boards seen) the first of the two in flash is read, good or not. The same goes for current
   blocks at different offsets that overlap, in every object: `_nv013754rm` (`76ec48` to `76ec64`) takes the first one
   in flash that covers the wanted byte, whatever the sequence bytes say, and a bad checksum there is the answer 0x25.
-- **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100 it scans the PROM window for the `JFFS` block and writes no
-  register. A missing and a damaged `IMG` both answer `NOT_SUPPORTED`, and so does an empty version string; the 16th
-  version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
+- **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100, and for `PBL` on every Pascal board (SD-128), it scans the
+  PROM window for the `JFFS` block and writes no register. A missing and a damaged `IMG` both answer `NOT_SUPPORTED`,
+  and so does an empty version string; the 16th version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
   It compares two current blocks for the same part in every object, whatever state bit 2 says. Of overlapping blocks at
   different offsets, `PBL` takes the good one with the higher sequence byte at each point where the block before it
   ended; `IMG` and `OBD` take the one whose offset had its first good block later in flash. A newer block for the same
@@ -1696,14 +1696,27 @@ a new entry starts at SD-26.
   on and one for ECC off. Which of the two is kept back is chosen when the list is applied, and stays with it even if a
   later activation reads another ECC state. A list without pages stays against a failed read, but a later list with
   pages replaces it, also after a resume, where stock keeps its empty one: this only takes more pages out of use.
-  `0x20801322` always describes the list in force. A GPU that is added again after a removal starts without a list. The
-  Tesla P100 and older GPUs use the same code.
+  `0x20801322` always describes the list in force. A GPU that is added again after a removal starts without a list. All
+  Pascal boards and older GPUs use the same code.
 - **Why:** dropping a page from the list lets the allocator hand out memory that is known to be bad.
 - **Stock's likely reason:** guess: its list lives as long as the heap that was built from it.
 - **Suspect it when:** a page added to the flash while the GPU is bound is still used, or missing from
   `nvidia-smi -q -d PAGE_RETIREMENT`, after all files were closed, or old pages are listed after the flash changed. Or
   a retired page is handed out, or the wrong one kept back, after a later activation read the ECC state differently.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
+- **Status:** open.
+
+### SD-128: a GeForce with a list of retired pages would keep them out of use
+- **Stock:** `_nv043894rm` asks for the list when it builds the heap only on a Tesla and on some Quadro boards
+  (`_nv030208rm`, GPU slot `0x3b8`). The query `0x20801322` has no such test, and no test of the chip (`_nv037253rm`).
+- **nvdriver:** the page allocator gets the list of every Pascal board and of GV100. It keeps back what the query reports.
+- **Why:** a page that the board marks as bad is not good on a GeForce. No GeForce image seen has a list, so today
+  nothing changes there.
+- **Stock's likely reason:** guess: page retirement is a feature of the products with ECC memory.
+- **Suspect it when:** a GeForce, or a Quadro that stock leaves out, has a little less free memory than with stock and
+  `0x20801322` lists pages.
+- **Code:** `has_flash_page_list` in `src/nvidia/src/rmapi/gpu.rs`, `activate_legacy_runtime` in
+  `src/nvidia/kernel/rmapi_node.rs`.
 - **Status:** open.
 
 ## RM control translation
