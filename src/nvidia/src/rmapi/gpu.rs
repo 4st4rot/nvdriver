@@ -3828,8 +3828,9 @@ fn is_gp100_pcie_16gb(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
 }
 
-/// `0x2080a097` on GP100: the two words stock 580.178.04 puts after a domain's percentage on a
-/// Tesla P100 (recorded under a compute load, the same on two boards). No public header names them.
+/// `0x2080a097` on GP100 and GP102: the two words stock puts after a domain's percentage on a
+/// Tesla P100 (580.178.04, recorded under a compute load, the same on two boards) and on a GeForce
+/// GTX 1080 Ti (580.196.07, idle). No public header names them.
 const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
     match domain {
         0x1000 => Some((40, 20)),
@@ -14519,27 +14520,29 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if num_domains == 0 || num_domains > 32 || num_clk_samples > 32 {
                     return status::INVALID_ARGUMENT;
                 }
-                // GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as domain
-                // 0x1000 (and utilization.memory as 0x10). Stock answers it with the GPU
-                // utilization, two more words per domain and its own tail [O].
-                let gp100 = gpu.is_gp100();
+                // nvidia-smi 580.178.04 asks for utilization.gpu as the graphics domain of our
+                // `0x20809064` reply (and for utilization.memory as 0x10): 0x1000 where the public
+                // map is stock's. Stock answers it with the GPU utilization, two more words per
+                // domain and its own tail [O].
+                let doubled = uses_2x_clock_domains(gpu);
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
-                        0x1000 if gp100 => gpu.live_gpu_util_pct.min(100),
+                        0x1000 if doubled => gpu.live_gpu_util_pct.min(100),
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
                     put(params, 8 + 16 * i, pct);
-                    if let Some((first, second)) = gp100_utilization_v2_extra(dom).filter(|_| gp100)
+                    if let Some((first, second)) =
+                        gp100_utilization_v2_extra(dom).filter(|_| doubled)
                     {
                         put(params, 12 + 16 * i, first);
                         put(params, 16 + 16 * i, second);
                     }
                 }
-                if gp100 {
+                if doubled {
                     put(params, 0x488, 167_000); // samplingPeriodUs
                     put(params, 0x48c, 0); // bValid
                 } else {

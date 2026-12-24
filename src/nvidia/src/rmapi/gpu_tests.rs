@@ -30986,3 +30986,37 @@ fn tesla_clock_scope_leaves_every_other_board_unchanged() {
     sub.facts().refresh_tesla_clocks(|_| Some(0), tesla_slot());
     assert!(sub.facts().tesla_clocks().is_none());
 }
+
+/// nvidia-smi takes the graphics domain from our `0x20809064` reply and asks `0x2080a097` for the
+/// utilization of that domain, so the two answers must agree on every board. The two words after
+/// each percentage and the tail come from stock on a Tesla P100 and a GeForce GTX 1080 Ti.
+#[test]
+fn utilization_answers_the_graphics_domain_of_the_public_map() {
+    let rom = P40_ROM.prom();
+    let doubled = (0x1000, [99, 40, 20], [61, 58, 29], [167_000, 0]);
+    let single = (0x1, [99, 0, 0], [61, 0, 0], [166_667, 1]);
+    for (mut sub, expected) in [
+        (tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom), doubled),
+        // A P40 whose VBIOS tables were not read keeps the map with domain 1.
+        (Gp100Subdevice::with_chip(P40_IDS.0, P40_IDS.1), single),
+        (tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom), single),
+        (Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de), single),
+        (Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de), single),
+        (Gp100Subdevice::new(), doubled),
+    ] {
+        sub.facts().live_gpu_util_pct = 99;
+        sub.facts().live_mem_util_pct = 61;
+        let mut map = std::vec![0u8; 520];
+        (map[4], map[8]) = (1, 1);
+        assert_eq!(sub.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut map), 0);
+        let graphics = word(&map, 12);
+        let mut util = std::vec![0u8; 1168];
+        util[0] = 2;
+        util[4..8].copy_from_slice(&graphics.to_le_bytes());
+        util[20] = 0x10;
+        assert_eq!(sub.control(CMD_PERF_GET_UTILIZATION_V2, &mut util), 0);
+        let words = |at: usize| [0, 4, 8].map(|i| word(&util, at + i));
+        let tail = [word(&util, 0x488), word(&util, 0x48c)];
+        assert_eq!((graphics, words(8), words(24), tail), expected);
+    }
+}
