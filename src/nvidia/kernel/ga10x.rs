@@ -1117,6 +1117,9 @@ pub(crate) struct Ga10xGpu {
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
     pub compute_mode_rules: u32,
     pub compute_mode_res_client: u32,
+    /// GSP-RM's `NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST` (`0x2080_0147`) answer for GR engine `i` (GR0..GR7)
+    /// and runqueue `j`: its one partner copy engine (`NV2080_ENGINE_TYPE`), 0 when not asked yet.
+    pub gr_partner_ce: [[u32; 2]; 8],
     /// Cached default `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`0x2080_121b`) reply.
     pub gr_sm_order_cached: bool,
     pub gr_sm_order_len: u16,

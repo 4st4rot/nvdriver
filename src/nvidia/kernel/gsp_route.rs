@@ -1162,11 +1162,21 @@ fn descendant_engine_cache_put(
     };
 }
 
+/// The engine (`NV2080_ENGINE_TYPE`) a new channel descendant of `class` runs on, as `channelDescendantConstruct_IMPL`
+/// picks its class descriptor (`channel_descendant.c:95-157`, the same in 580.178.04 and 620.85.02), and its
+/// allocation-parameter key; 0 when unknown here.
+///
+/// A copy engine object: on a chip with host engine expansion and per-runlist channel RAM (Ampere and later,
+/// `bHostEngineExpansion`/`bUsePerRunlistChram`, `g_kernel_fifo_nvoc.c`) the channel's engine decides, not the
+/// allocation parameters: a CE on a GR channel runs on the GR engine's partner CE for the channel's runqueue
+/// (`kfifoGetEnginePartnerList_HAL`, exactly one partner), any other channel's CE on the channel's engine. Earlier
+/// chips take the parameters (`kceGetEngineDescFromAllocParams`).
 fn resolve_descendant_engine_id(
     g: &mut Ga10xGpu,
     gpu: u32,
     client: u32,
     parent: u32,
+    parent_class: u32,
     class: u32,
     params: &[u8],
 ) -> (u32, u64) {
@@ -1174,7 +1184,19 @@ fn resolve_descendant_engine_id(
     if class == 0x9072 {
         return (0, alloc_key);
     }
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
     let parent_engine = objs::channel_engine(g, client, parent).unwrap_or(0);
+    let channel_decides = !matches!(
+        g.boot_id().arch_family(),
+        None | Some(
+            ArchFamily::Kepler
+                | ArchFamily::Maxwell1
+                | ArchFamily::Maxwell2
+                | ArchFamily::Pascal
+                | ArchFamily::Volta
+                | ArchFamily::Turing
+        )
+    );
     let static_id = if is_gsp_gr_class(class) || class == 0xa040 {
         if (1..=8).contains(&parent_engine) {
             parent_engine
@@ -1182,7 +1204,12 @@ fn resolve_descendant_engine_id(
             1
         }
     } else if is_gsp_copy_class(class) {
-        if params.len() >= 8 && rd(params, 0) == 1 && rd(params, 4) != 0 {
+        if channel_decides && (1..=8).contains(&parent_engine) {
+            let runqueue = objs::channel_runqueue(g, client, parent).unwrap_or(0);
+            gr_partner_ce(g, parent_class, parent_engine, runqueue)
+        } else if channel_decides && parent_engine != 0 {
+            parent_engine
+        } else if params.len() >= 8 && rd(params, 0) == 1 && rd(params, 4) != 0 {
             rd(params, 4)
         } else if (9..=28).contains(&parent_engine) {
             parent_engine
@@ -1200,6 +1227,42 @@ fn resolve_descendant_engine_id(
         0
     };
     (engine_id, alloc_key)
+}
+
+/// GR engine `gr`'s partner copy engine for `runqueue` (`NV2080_ENGINE_TYPE`), from GSP-RM's
+/// `NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST` (`0x2080_0147`, 144 B: `engineType`, `partnershipClassId`,
+/// `runqueue`, `numPartners`, `partnerList[32]`) on the kernel side's own subdevice, kept per GPU. GSP-RM answers it
+/// from the same FIFO engine table NVIDIA's kernel side reads (`kfifoGetEnginePartnerList_GM107`: the engines on GR's
+/// runlist that share the PBDMA of the runqueue). `partnershipClassId` is the channel's class, which the control
+/// requires to be a FIFO class. 0 when GSP-RM refuses or names other than one partner (stock then refuses the
+/// object, `NV_ERR_INVALID_STATE`).
+#[inline(never)]
+fn gr_partner_ce(g: &mut Ga10xGpu, channel_class: u32, gr: u32, runqueue: u32) -> u32 {
+    use nv_rs_core::rmapi::ctrl_ext3::CMD_GPU_0147 as PARTNERLIST;
+    let (Some(gr_idx), Ok(rq)) = (gr.checked_sub(1), usize::try_from(runqueue)) else {
+        return 0;
+    };
+    let Some(cached) = g.gr_partner_ce.get(gr_idx as usize).and_then(|row| row.get(rq)).copied() else {
+        return 0;
+    };
+    if cached != 0 {
+        return cached;
+    }
+    // on the heap: a zeroed 144-byte array on the stack is a `memset` call
+    let Ok(mut buf) = crate::ga10x_mem::params(144) else {
+        return 0;
+    };
+    let p = &mut buf.get()[..144];
+    wr(p, 0, gr);
+    wr(p, 4, channel_class);
+    wr(p, 8, runqueue);
+    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+    if require_copyback(g.rm_control_with_copyback(ic, is, PARTNERLIST, p)) != Ok(0) || rd(p, 12) != 1 {
+        return 0;
+    }
+    let ce = rd(p, 16);
+    g.gr_partner_ce[gr_idx as usize][rq] = ce;
+    ce
 }
 
 #[inline]
@@ -8003,7 +8066,7 @@ fn post_alloc(
                 wr(params, 8, rd(p, 8));
             }
             let (engine_id, alloc_key) =
-                resolve_descendant_engine_id(g, par.gpu, client, parent, class, params);
+                resolve_descendant_engine_id(g, par.gpu, client, parent, par.class, class, params);
             let mut m = mirror(par.gpu);
             m.engine_id = engine_id;
             m.descendant_alloc_key = alloc_key;
@@ -21460,6 +21523,66 @@ mod tests {
         assert_eq!(run(true, false, 0x9096, 0x9096_0107, &ok, 2), (1, 15, 2));
         let mut p = reply(2);
         rewrite_r620_reply_on_580(|| panic!("version looked up"), false, 0x2080, 0x2080_0102, &ok, &mut p);
+    }
+
+    /// On Ampere a copy engine object's engine is its channel's: on a GR channel GR's partner CE for the channel's
+    /// runqueue, asked of GSP-RM once per runqueue (stock 620.85.02 on a GA102: COPY0 under runqueue 0, COPY1 under
+    /// runqueue 1, for the same VERSION_1 `engineType` COPY0), on a CE channel that CE. Turing takes the parameters.
+    #[test]
+    fn copy_engine_objects_take_the_engine_of_their_channel_on_ampere() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+        use nv_rs_core::rmapi::ctrl_ext3::CMD_GPU_0147 as PARTNERLIST;
+        let gpu = 0x580c_a00eu32;
+        let client = 0xc1e5_801eu32;
+        let (gr0, gr1, ce2) = (0xbeec_0100u32, 0xbeec_0104u32, 0xbeec_0108u32);
+        // GSP-RM's answer: one partner
+        let partner = |ce: u32| {
+            let mut p = [0u8; 144];
+            wr(&mut p, 0, 1);
+            wr(&mut p, 4, 0xc56f);
+            wr(&mut p, 12, 1);
+            wr(&mut p, 16, ce);
+            control_reply(PARTNERLIST, 0, &p)
+        };
+        let (copy1, copy0) = (partner(0xa), partner(0x9));
+        let replies = [&copy1, &copy0].map(|r| (fw::function::GSP_RM_CONTROL, &r[..]));
+        // VERSION_1, engineType COPY0
+        let mut ce_params = [0u8; 8];
+        wr(&mut ce_params, 0, 1);
+        wr(&mut ce_params, 4, 0x9);
+        let seed = |g: &mut Ga10xGpu| {
+            for (slot, (handle, engine, runqueue)) in [(gr0, 1, 0), (gr1, 1, 1), (ce2, 0xb, 0)].into_iter().enumerate() {
+                g.objs.test_seed_chan(slot, client, 0xcef8_0003, handle, 0x10 + slot as u32);
+                g.objs.test_seed_chan_engine(slot, engine, runqueue);
+            }
+        };
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            gsp.boot_id = BootId::from_pmc_boot(0x1720_00a1, 0x1720_00a1); // GA102
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                seed(g);
+                let mut engine = |channel: u32| {
+                    resolve_descendant_engine_id(g, gpu, client, channel, 0xc56f, 0xc7b5, &ce_params).0
+                };
+                assert_eq!(engine(gr1), 0xa);
+                assert_eq!(engine(gr0), 0x9);
+                // asked once per runqueue
+                assert_eq!(engine(gr1), 0xa);
+                assert_eq!(engine(gr0), 0x9);
+                assert_eq!(engine(ce2), 0xb);
+            });
+        });
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            gsp.boot_id = BootId::from_pmc_boot(0x1640_00a1, 0x1640_a100); // TU104
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                seed(g);
+                for channel in [gr0, gr1, ce2] {
+                    let got = resolve_descendant_engine_id(g, gpu, client, channel, 0xc56f, 0xc7b5, &ce_params);
+                    assert_eq!(got.0, 0x9);
+                }
+            });
+        });
     }
 
     /// Two clients ask for GR information before anybody has asked for the MIG mode: each gets GSP-RM's answer for its
