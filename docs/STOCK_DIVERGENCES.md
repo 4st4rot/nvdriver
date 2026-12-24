@@ -815,20 +815,45 @@ a new entry starts at SD-26.
 
 ## Timer
 
-### SD-71: a GPU time that cannot be read is an error, not OK
+### SD-71: a GPU time that cannot be read is an error, except in the time correlation
 
 - **Stock:** `subdeviceCtrlCmdTimerGetTime_IMPL` (580.178.04 `subdevice_ctrl_timer_kernel.c`, `0x20800403`) ignores the
   status of `tmrGetCurrentTime` and returns OK. The time is then ~0 for a lost GPU or a GPU in reset. When TIME_0 has
-  bad low bits three times, `tmrGetTimeEx_GM107` starts PTIMER again and the time is 0.
+  bad low bits three times, `tmrGetTimeEx_GM107` starts PTIMER again and the time is 0. The time correlation
+  (`0x20800406`, `_nv058659rm`) checks the GPU only for the OS time: a GPU that is lost gives `GPU_IS_LOST`. For the
+  TSC and the platform time it uses the register words as they are, so a lost GPU gives OK and a time of ~0.
 - **nvdriver:** the control returns `GPU_IS_LOST` for a failed read, and `INVALID_STATE` for bad TIME_0 bits or a high
   word that does not settle in eight tries. A pre-GSP GPU without an active engine has no PTIMER access and gets
   `NOT_SUPPORTED`. The time is ~0 in each case. PTIMER is not started again. This applies to a pre-GSP GPU and to the
   default GSP path (`gsp_route.rs`). The older session path (`gsp_bringup::forward_escape`, for example with
   `ga10x_gsp=0`) sends the control to GSP-RM.
-- **Why:** a caller cannot tell ~0 or 0 with OK from a time.
-- **Stock's likely reason:** guess: the wrapper has always returned OK, and its callers do not check the time.
+  On a pre-GSP GPU, `0x20800406` returns OK with paired CPU and GPU times. Clocks 1 and 2 take the requested number
+  of samples. With a count of 0 they read neither clock and return OK even if the GPU is lost. Clock 3 takes one
+  sample for any valid count, including 0. If the CPU clock is unavailable, the engine is inactive, the GPU is lost
+  or its timer cannot provide a stable value, the driver writes `(0, 0)` for that sample and continues.
+- **Registers of `0x20800406`, stock:** for clocks 2 and 3 (`_nv059580rm` and
+  `subdeviceCtrlCmdTimerGetGpuCpuTimeCorrelationInfo_IMPL`) stock reads the high word once, then only the low word
+  between two CPU times, and the high word again after the third sample. If it changed, all three are taken again. On
+  GV100 stock reads `NV_USERMODE_TIME_0` and `_1` (`0x810080`, `0x810084`) for these clocks while
+  `PDB_PROP_GPU_NV_USERMODE_ENABLED` is set (`tmrGetGpuPtimerOffset_GV100`, `_nv059609rm`, `_nv059606rm`), and
+  `0x9400` and `0x9410` while it is not.
+- **Registers of `0x20800406`, nvdriver:** each GPU time is one checked read of high, low and high word, so at least
+  three registers lie between two CPU times. GV100 always uses `0x9400` and `0x9410`. The CPU time is the start plus
+  half of the gap; stock halves the sum of both times, which is the same as long as the sum fits in 64 bits.
+- **Why:** a caller cannot tell ~0 or 0 with OK from a time. `0x20800406` is the exception, also for a lost GPU and a
+  timer that gives no clean value: NVML sends it with the OS time when it sets up a GPU (580.178.04 `libnvidia-ml.so`,
+  `cDmalDeviceInit`, 0xa2430, disassembly), and the first versions of `nvmlInit` (0x93c00), `nvmlDeviceGetCount`
+  (0x93f70) and `nvmlDeviceGetHandleByIndex` (0x941e0) stop at the first GPU whose setup fails, except for missing
+  permission. An error would hide the healthy GPUs after it. Stock can do that for a lost GPU, but nvdriver also reads
+  a PRI error word in TIME_1 as a lost GPU, which stock does not. The registers: `0x20800406` uses the read that
+  `0x20800403` has, with its checks, and stock reads the same two registers on GV100 without the property.
+- **Stock's likely reason:** guess: the wrapper has always returned OK, and its callers do not check the time. For the
+  registers also a guess: one register between two CPU times keeps the gap short, and the usermode page is the
+  timer that user space reads on GV100.
 - **Suspect it when:** a program that asks for the GPU time gets RM status `0xf` or `0x40`, or `0x56` on a pre-GSP GPU
-  that is not active.
+  that is not active; or `0x20800406` returns OK with a CPU and GPU time of 0, also for a GPU that is lost.
+  The registers: converted GPU times for clocks 2 and 3 are less exact than on stock by about two
+  register reads, or a GV100 gives times that do not agree with its usermode timer.
 - **Code:** `src/nvidia/src/rmapi/providers/tmr.rs`, `src/nvidia/src/rmapi/gpu.rs`, `src/nvidia/kernel/gsp_route.rs`.
 - **Status:** open.
 
