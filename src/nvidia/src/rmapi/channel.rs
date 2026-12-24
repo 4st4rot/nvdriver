@@ -2610,6 +2610,31 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
+    /// The group ids that [`Self::allocate_group_id`] does not give out now. Stock counts the
+    /// same bitmap for 0x20801108 (`_nv057760rm`); a channel without a group has its own there.
+    pub fn group_ids_in_use(&self, gpu: u32, kernel: &KernelIds) -> u32 {
+        let live = |id: u32| {
+            let mut groups = self.groups.iter().flatten();
+            groups.any(|group| group.gpu == gpu && group.id == id)
+        };
+        let retired = |ch: &&Channel| ch.gpu == gpu && ch.retire_pending;
+        let mut count = kernel.groups.count_ones();
+        count += self
+            .groups
+            .iter()
+            .flatten()
+            .filter(|group| group.gpu == gpu)
+            .count() as u32;
+        // A retired channel keeps the id of its freed group; count each such id once.
+        for (index, ch) in self.channels.iter().flatten().filter(retired).enumerate() {
+            let mut before = self.channels.iter().flatten().filter(retired).take(index);
+            if !live(ch.group_id) && before.all(|other| other.group_id != ch.group_id) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// `kfifoChidMgrAllocChid_IMPL` on the global heap, GROW_UP with owner isolation: the
     /// lowest free id whose block of [`CHID_BLOCK`] ids is free or holds only channels of
     /// the same isolation id. `owner_of` gives the isolation id of a client.

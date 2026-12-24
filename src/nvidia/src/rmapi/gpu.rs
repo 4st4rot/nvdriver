@@ -3382,6 +3382,26 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
+    /// `channels` is the number of channel ids of the GPU. The indices without a proven
+    /// value (0, 4, 6 to 9) give 0, as before.
+    fn fifo_info_value(&self, index: u32, channels: u32) -> u32 {
+        let gv100 = self.is_gv100();
+        match index {
+            1 => channels,
+            // Channels in one group: `_nv040313rm`, `_nv040314rm`.
+            2 if gv100 => channel::MAX_GROUP_CHANNELS as u32,
+            2 => 32,
+            // Subcontexts in one group. GV100 (`_nv040326rm`) reads 0x404030 bits 11:0, 0x40 on
+            // the traced V100; `_nv040325rm` is GM107 and GM108, `_nv040327rm` GM200 to GP108.
+            3 | 10 if gv100 => channel::MAX_SUBCONTEXTS,
+            3 | 10 if self.arch()[0] == 0x110 => 1,
+            3 | 10 => 2,
+            // Default time slice in microseconds: `_nv040210rm`, `_nv040211rm`.
+            5 => channel::DEFAULT_TIMESLICE_US as u32,
+            _ => 0,
+        }
+    }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then the larger of that rating (or the architecture default) and
     /// the live clock. On Maxwell (`GM10x` / `GM20x`) the rating comes from P-state Table 4.0
@@ -15207,6 +15227,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // `_nv057824rm` (`0x20800188`, u64): maximum GMMU page size exposed by the GPU.
             ctrl_ext5::CMD_GPU_0188 => {
                 max_supported_page_size_control(params, gpu.max_supported_page_size())
+            }
+            ctrl_ext6::CMD_FIFO_1109 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
+                let channels = self.engine.kernel_ids(entry.gpu_id).channels;
+                ctrl_ext6::fifo_info(params, &|index| gpu.fifo_info_value(index, channels))
+            }
+            // `_nv057760rm`: channel ids of the GPU, then the group ids in use.
+            ctrl_ext7::CMD_SUBDEV_1108 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
+                let kernel = self.engine.kernel_ids(entry.gpu_id);
+                let in_use = self
+                    .classes
+                    .channels
+                    .group_ids_in_use(entry.gpu_id, &kernel);
+                put(params, 0, kernel.channels);
+                put(params, 4, in_use);
+                status::OK
             }
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
