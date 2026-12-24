@@ -6,11 +6,12 @@
 # unconnected DP port (or a second connected DP port) can log DPCD/AUX read
 # failures while the selected connector completes its modeset cleanly. When
 # CONNECTOR_MAP (nv_conn_probe output) names the selected connector, suppress
-# those DPCD/AUX diagnostics only for other connectors whose name is DP-*.
-# Every other error, and every failure for the selected connector or an
-# unknown dpy, still counts. Without a usable map, nothing is suppressed.
-# The result is "errors ignored": suppressed lines are reported separately,
-# never counted as errors.
+# those DPCD caps and AUX read diagnostics only for other connectors whose name
+# is DP-*. DP AUX write failures stay actionable: they may be DSC/FEC or
+# teardown programming, not a probe of an idle port. Every other error, and
+# every failure for the selected connector or an unknown dpy, still counts.
+# Without a usable map, nothing is suppressed. The result is "errors ignored":
+# suppressed lines are reported separately, never counted as errors.
 
 function normalize_hex(raw) {
     sub(/^0[xX]/, "", raw)
@@ -29,7 +30,7 @@ function ignored_line(line,    dpy, name) {
             dpy = substr(line, RSTART + 4, RLENGTH - 4)
             sub(/[ \t]+DPCD caps:$/, "", dpy)
         }
-    } else if (line ~ /nvidia_rs_modeset:[ \t]+DP AUX / &&
+    } else if (line ~ /nvidia_rs_modeset:[ \t]+DP AUX rd / &&
                match(line, /dpy=0x[0-9a-fA-F]+/)) {
         dpy = substr(line, RSTART + 4, RLENGTH - 4)
     }

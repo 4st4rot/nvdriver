@@ -31,6 +31,10 @@ AUX_OTHER = (
     "[ 3927.401339] nvidia_rs_modeset: DP AUX rd addr=0xe len=1 dpy=0x4000 "
     "failed st=0x1f reply=0x0 sz=0"
 )
+AUX_WR_OTHER = (
+    "[ 3927.401400] nvidia_rs_modeset: DP AUX wr addr=0x0 len=1 dpy=0x4000 "
+    "failed st=0x1f reply=0x0 sz=0"
+)
 DPCD_SELECTED = (
     "[ 3927.401500] nvidia_rs_modeset: dpy 0x400 DPCD caps: 0x000e=0x00 "
     "ext_block=skipped base 0x00/0x00 (read failed) ext 0x00/0x00 (skipped) "
@@ -81,6 +85,12 @@ class TestDmesgErrors(unittest.TestCase):
             selected="HDMI-A-1",
         )
         self.assert_counts(proc, errors=3, ignored=2)
+
+    def test_ignores_aux_read_but_not_write_on_other_dp(self):
+        proc = self.count([AUX_OTHER, AUX_WR_OTHER], selected="HDMI-A-1")
+        # Reads are connector probing; writes may be DSC/FEC or teardown of
+        # another port and stay actionable.
+        self.assert_counts(proc, errors=1, ignored=1)
 
     def test_counts_selected_dp_connector_failures(self):
         proc = self.count(
