@@ -18,6 +18,8 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
+#define NV_RS_KMS_ELD_MAX_BYTES    96U
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
@@ -103,6 +105,10 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u32 physical_location; /* GET_CONNECTOR_DATA data[0].location, or U32_MAX */
+	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
+	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
+	u32 or_location;      /* OR_GET_INFO location (0 = chip) */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -140,6 +146,26 @@ struct nv_rs_modeset_dma_buf {
 	 * to the pool only once the buffer is really freed: on a clean teardown, or on a later reclaim
 	 * after the firmware confirmed the client is gone. */
 	bool  retained;
+};
+
+struct sg_table;
+struct device;
+
+/* The host backing of a scanout sysmem entry that a retained session still holds when the modeset
+ * module unloads: its pages, the RM page pin and the DMA mapping the firmware may still read through.
+ * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
+ * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
+ * Must match modeset_iface_exports.c. */
+struct nv_rs_modeset_sysmem_park {
+	struct list_head link;
+	u32 gpu_id;
+	u32 h_client;
+	struct page **pages;
+	u32 page_count;
+	u64 pin_token;
+	struct sg_table *sgt;
+	struct device *dma_dev;
+	void *owner;
 };
 
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
@@ -181,6 +207,7 @@ struct nv_rs_kms_memory {
 	u32 rm_ctxdma_handle;
 	u64 sysmem_pin_token;
 	struct page **pages;
+	u32 cpu_cache;        /* CPU mappings of pages[]: 0 cached, 1 uncached, 2 write-combined */
 	void *kmap_addr;
 	u32 refcount;
 };
@@ -202,11 +229,19 @@ struct nv_rs_kms_head_commit {
 	u32 fb_format;        /* DRM_FORMAT_* fourcc */
 	u64 fb_modifier;      /* DRM_FORMAT_MOD_* */
 	u32 fb_offset;
+	u32 src_x;            /* Primary plane source crop origin X in pixels */
+	u32 src_y;            /* Primary plane source crop origin Y in pixels */
+	u32 src_w;            /* Primary plane source crop width in pixels (0 = fb_width) */
+	u32 src_h;            /* Primary plane source crop height in pixels (0 = fb_height) */
 	struct nv_rs_kms_memory *cursor_mem;
 	s32 cursor_x;
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
+	u8  audio_eld_len;
+	u8  audio_max_freq;
+	u8  audio_pad[2];
 };
 
 struct nv_rs_kms_device;
@@ -214,6 +249,10 @@ struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
 typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+
+bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post);
 
 struct nv_rs_kms_drm_callbacks {
 	void (*gpu_probe)(u32 gpu_id);
@@ -262,6 +301,10 @@ struct nv_rs_kms_ops {
 				    struct module *release_owner);
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
+	/* The GPU goes: system memory keeps its pages and kernel mapping for the consumers still holding them, and
+	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
+	void (*disown_memory)(struct nv_rs_kms_device *dev,
+			      struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
@@ -282,7 +325,9 @@ struct nv_rs_kms_ops {
 						    u64 size);
 	void (*semsurf_destroy)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_semsurf *ss);
-	u64 (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index);
+	/* 0 and *value, or a negative errno when the value could not be read.
+	 * RM-backed surfaces return -EBUSY when the RM locks are held. */
+	int (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index, u64 *value);
 	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
@@ -296,8 +341,18 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
+	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
+			  u32 *dpy, u32 *side_mask);
+
+#define NV_RS_KMS_ABI_VERSION      6U
+
+int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
+			 size_t ops_size, size_t head_commit_size);
+u16 nv_rs_device_file_initial_mode(void);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

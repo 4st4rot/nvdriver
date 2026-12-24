@@ -54,6 +54,13 @@ impl BootId {
         Self::decode(pmc_boot_0, pmc_boot_42)
     }
 
+    /// True for GP10x Pascal (GP102–GP108): legacy `PMC_BOOT_0` architecture
+    /// `0x130` with a nonzero implementation. GP100 is also `0x130` but has
+    /// implementation `0`.
+    pub const fn is_gp10x(&self) -> bool {
+        self.boot0_arch == 0x130 && self.boot0_impl != 0
+    }
+
     /// 6-bit `PMC_BOOT_42` architecture number (`(boot42 >> 24) & 0x3f`, e.g. `0x14` for Volta).
     pub const fn boot42_arch(&self) -> u32 {
         self.architecture >> 4
@@ -67,6 +74,39 @@ impl BootId {
     /// Resolves the static [`ChipProfile`] for this decoded `BootId`.
     pub fn profile(&self) -> Option<ChipProfile> {
         profile_for(self.boot42_arch(), self.implementation)
+    }
+
+    /// Returns `false` for Blackwell 2 integrated SoC dies (`GB20B` / `GB20C`,
+    /// `arch = 0x1b`, `impl = 0xb | 0xc`) where PCIe Function-Level Reset resets
+    /// the entire SoC and `open-gpu-kernel-modules` (`g_gpu_nvoc.c`) clears
+    /// `PDB_PROP_GPU_TRIGGER_PCIE_FLR`.
+    pub const fn allows_pcie_flr(&self) -> bool {
+        !matches!(
+            (self.arch_family(), self.implementation),
+            (Some(ArchFamily::Blackwell2), 0xb | 0xc)
+        )
+    }
+
+    /// Whether the chip can have MIG at all: the chips for which stock starts with `PDB_PROP_GPU_MIG_SUPPORTED` true
+    /// (`g_gpu_nvoc.c` of 580.178.04: GA100, GH100, GB100, GB102, GB10B, GB110, GB112, GB202, GB203; 620.73.04 adds
+    /// GR100 and GR102). On every other chip the property is false from the start and nothing sets it, so MIG does not
+    /// exist there. On these GSP-RM has the last word (`ga10x_gsp::StaticInfo::mig_supported`). `true` for a chip of an
+    /// unknown family.
+    pub const fn may_have_mig(&self) -> bool {
+        match self.arch_family() {
+            Some(ArchFamily::Ampere) => self.implementation == 0,
+            Some(ArchFamily::Blackwell2) => matches!(self.implementation, 0x2 | 0x3),
+            Some(ArchFamily::Hopper | ArchFamily::Blackwell1 | ArchFamily::Rubin) | None => true,
+            Some(
+                ArchFamily::Kepler
+                | ArchFamily::Maxwell1
+                | ArchFamily::Maxwell2
+                | ArchFamily::Pascal
+                | ArchFamily::Volta
+                | ArchFamily::Turing
+                | ArchFamily::Ada,
+            ) => false,
+        }
     }
 }
 
@@ -1014,6 +1054,15 @@ mod tests {
     }
 
     #[test]
+    fn gp10x_identity_excludes_gp100_and_volta() {
+        for boot0 in [0x1320_00a1, 0x1360_00a1, 0x1370_00a1] {
+            assert!(BootId::decode(boot0, 0).is_gp10x());
+        }
+        assert!(!BootId::decode(0x1300_00a1, 0).is_gp10x());
+        assert!(!BootId::decode(0x1400_00a1, 0).is_gp10x());
+    }
+
+    #[test]
     fn every_discrete_580_chip_tuple_has_verified_profile_and_classes() {
         let mut discrete_count = 0usize;
         for chip in &hardware::CHIPS {
@@ -1826,6 +1875,40 @@ mod tests {
                         BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     ]
                 );
+            }
+        }
+
+        #[test]
+        fn allows_pcie_flr_blocks_gb20b_and_gb20c_only() {
+            // DGX Spark GB10 (GB20B: PMC_BOOT_0=0x1bb000a1, PMC_BOOT_42=0x1bba1000) and GB20C.
+            assert!(!BootId::decode(0x1bb0_00a1, 0x1bba_1000).allows_pcie_flr());
+            assert!(!BootId::decode(0x1bc0_00a1, 0x1bca_1000).allows_pcie_flr());
+            // Discrete Blackwell 2, Blackwell 1 (including GB10B), Ada, and Ampere allow FLR.
+            for (boot0, boot42) in [
+                (0x1ab0_00a1u32, 0x1aba_1000u32), // GB10B
+                (0x1b20_00a1, 0x1b20_00a1),       // GB202
+                (0x1b30_00a1, 0x1b30_00a1),       // GB203
+                (0x1970_00a1, 0x1970_00a1),       // AD107
+                (0x1720_00a1, 0x1720_00a1),       // GA102
+            ] {
+                assert!(BootId::decode(boot0, boot42).allows_pcie_flr());
+            }
+        }
+
+        /// The ChipHal list of `PDB_PROP_GPU_MIG_SUPPORTED` (`g_gpu_nvoc.c`) against the chip ids of `nv_arch.h`.
+        #[test]
+        fn mig_chips_are_the_ones_of_the_stock_hal_list() {
+            let chip = |id: u32| BootId::decode(0, id << 20).may_have_mig();
+            for id in [
+                0x170, 0x180, 0x1a0, 0x1a2, 0x1a3, 0x1a4, 0x1ab, 0x1b2, 0x1b3, 0x1c0, 0x1c2,
+            ] {
+                assert!(chip(id), "{id:#x}");
+            }
+            for id in [
+                0x140, 0x162, 0x164, 0x166, 0x167, 0x168, 0x172, 0x173, 0x174, 0x176, 0x177, 0x192,
+                0x193, 0x194, 0x196, 0x197, 0x1b5, 0x1b6, 0x1b7, 0x1bb, 0x1bc,
+            ] {
+                assert!(!chip(id), "{id:#x}");
             }
         }
     }

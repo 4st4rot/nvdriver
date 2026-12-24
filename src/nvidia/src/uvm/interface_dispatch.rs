@@ -3501,7 +3501,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// Collects all non-retiring hardware-bound channels on `(gpu_id, lifetime, runlist)` except `exclude_channel`
     /// (`0` excludes none), allowing hardware runlist removal before the channel's registry
-    /// entry is dropped.
+    /// entry is dropped: the runlist image that comes next.
     pub fn collect_runlist_channels_excluding(
         &self,
         gpu_id: u32,
@@ -3510,21 +3510,49 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         exclude_channel: u64,
         out: &mut [(u16, u16, u64, u64)],
     ) -> usize {
-        let mut n = 0usize;
-        for c in self.channels.iter().flatten() {
-            if c.handle != exclude_channel
-                && !c.hw_retiring
+        self.collect_runlist_stop_channels(gpu_id, lifetime, runlist, exclude_channel, out)
+            .1
+    }
+
+    /// Collects every hardware-bound channel on `(gpu_id, lifetime, runlist)` except
+    /// `exclude_channel` into `out` for a group preempt: the channels that stay on the runlist
+    /// first, then the retiring ones. Returns `(total, staying)`. `out[..total]` is every channel
+    /// the hardware can still run, and all of them are disabled before the wait for the group to
+    /// leave: a retiring channel is still loaded until its own teardown unbinds it.
+    /// `out[..staying]` are enabled again afterwards; a retiring channel is not, its teardown
+    /// owns it.
+    pub fn collect_runlist_stop_channels(
+        &self,
+        gpu_id: u32,
+        lifetime: u64,
+        runlist: u32,
+        exclude_channel: u64,
+        out: &mut [(u16, u16, u64, u64)],
+    ) -> (usize, usize) {
+        let bound = |c: &ChannelSlot| {
+            c.handle != exclude_channel
                 && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
                 && c.hw_lifetime == lifetime
                 && c.hw_runlist == runlist
-                && n < out.len()
-            {
-                out[n] = (c.hw_tsg_id, c.hw_chid, c.hw_inst_phys, c.hw_userd_phys);
-                n += 1;
+        };
+        let mut n = 0usize;
+        let mut staying = 0usize;
+        for retiring in [false, true] {
+            for c in self.channels.iter().flatten() {
+                if bound(c) && c.hw_retiring == retiring {
+                    if n == out.len() {
+                        break;
+                    }
+                    out[n] = (c.hw_tsg_id, c.hw_chid, c.hw_inst_phys, c.hw_userd_phys);
+                    n += 1;
+                }
+            }
+            if !retiring {
+                staying = n;
             }
         }
-        n
+        (n, staying)
     }
 
     /// Collects all hardware instance-block VRAM physical addresses belonging to `va_space`.
@@ -5148,6 +5176,34 @@ mod tests {
             ArchFamily::Blackwell2,
         ] {
             assert_eq!(usermode_time_bar0_offsets(fam), (0x00bb_0080, 0x00bb_0084));
+        }
+    }
+
+    #[test]
+    fn address_space_create_uses_legacy_timer_offsets_and_subctx_for_pascal_maxwell() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let bar0 = 0x1000_0000usize;
+        for (idx, (fam, arch, imp)) in [
+            (ArchFamily::Maxwell1, 0x110u32, 0x7u32),
+            (ArchFamily::Maxwell2, 0x120, 0x4),
+            (ArchFamily::Pascal, 0x130, 0x4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let uuid = [0x40 + idx as u8; 16];
+            let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            desc.family = fam;
+            desc.gpu_arch = arch;
+            desc.gpu_implementation = imp;
+            desc.bar0_vaddr = bar0;
+            reg.add_probed_gpu(desc).unwrap();
+            let (sess, _) = reg.session_create().unwrap();
+            let dev = reg.device_create(sess, &uuid).unwrap();
+            let (_va, info) = reg.address_space_create(dev, 0, 1u64 << 40, false).unwrap();
+            assert_eq!(info.time0_offset as usize, bar0 + 0x9400);
+            assert_eq!(info.time1_offset as usize, bar0 + 0x9410);
+            assert_eq!(info.max_subctx_count, 1);
         }
     }
 
