@@ -6020,6 +6020,7 @@ pub const P2P_LINKS: usize = 32;
 /// What a clean scrub grant does with a compressible PTE kind.
 /// Physical CE memset does not clear the compression bit cache. Until a virtual `0x09`
 /// scrub exists, `COMPR_REQUIRED` fails closed and `COMPR_ANY` downgrades without a VRAM write.
+/// Stock divergence SD-109.
 enum ComprPolicy {
     Reject,
     Downgrade,
@@ -10424,7 +10425,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let mut scrub_res =
                 channel::zero_granted_video(memory, engine, channels, gpu_id, &granted, pte_kind);
             // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
-            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
+            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`, stock divergence SD-109),
             // fall back to the matching uncompressed Turing+ kind, clear the granted compression
             // and ZBC flags in `reply`, and scrub with the uncompressed kind.
             // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.

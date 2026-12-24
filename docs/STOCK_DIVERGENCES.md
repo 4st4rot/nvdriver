@@ -407,6 +407,33 @@ a new entry starts at SD-26.
   `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
 - **Status:** open.
 
+### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
+- **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
+  (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`: `GENERIC_MEMORY_COMPRESSIBLE`
+  0x08, `COMPR_REQUIRED` and `ZBC_PREFER_ZBC` written back) and scrubs it with a compressible kind
+  (`memmgrGetPteKindForScrubber_TU102`, kind 0x09), through CeUtils in virtual mode when comptags are 1:1
+  (`memmgrInitCeUtils_IMPL`), so the CE memset also clears the compression bits. Observed [O]: stock
+  620.85.02 on an RTX 3090 answers the Vulkan video images' `NVOS32_FUNCTION_ALLOC_SIZE` (flags 0xc10d, attr
+  0x01002000, attr2 0x4) with attr 0x11001000, attr2 0x6, format 0x08.
+- **nvdriver:** with `ga10x_gsp=1` the asynchronous scrubber (`ga10x_scrub`) is up, so client video allocations
+  (class 0x40) come back as clean grants (`ScrubGrant::Clean`). `Bound::video_memory`'s clean branch
+  (`clean_grant_compr`, `downgrade_compressible`) rewrites a compressible kind to the uncompressed one, because that
+  scrubber zeroes through the physical aperture and leaves the compression bits alone: attr 0x11000000
+  (`COMPR_NONE`), attr2 0x5 (`ZBC_PREFER_NO_ZBC`), format 0x06. `COMPR_REQUIRED` fails with NOT_SUPPORTED. When the
+  scrubber is down, the synchronous path does the same: `scrub_video_memory_for_kind` refuses the compressible kind
+  and `video_memory` downgrades. The GSP-RM sessions of `gsp_bringup` keep compression when their scrubber has a BAR1
+  scratch window.
+- **Why:** there is no compression-aware scrub on that route; a compressible surface zeroed with an uncompressed kind
+  could read back stale compressed data.
+- **Stock's likely reason:** guess: memory bandwidth, and ZBC fast clears, which need a compressible surface.
+- **Suspect it when:** a graphics or video workload passes on stock and fails or runs slower here, and the capture
+  shows `COMPR_ANY` allocations answered with format 0x06 instead of 0x08 (for example #2518, Vulkan encode QP
+  feedback, where this is the only allocation-level difference before the first failing query; not confirmed as the
+  cause).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`Bound::video_memory`, `clean_grant_compr`, `downgrade_compressible`),
+  `src/nvidia/kernel/rmapi_engine.rs` (`scrub_video_memory_for_kind`).
+- **Status:** open.
+
 ### SD-112: a double-bit memory error on GV100 is reported once a second, without its address
 - **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and
   subpartition (`0x478588`, `0x4785cb`), if the address differs from the last one printed for the GPU (`0x478553`).

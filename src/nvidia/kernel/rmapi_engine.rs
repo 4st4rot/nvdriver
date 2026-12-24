@@ -13630,6 +13630,8 @@ impl Engine for LiveEnginePool {
                 gpu, offset, bytes, clear_cbc,
             );
         }
+        // Stock divergence SD-109: the GA10x route has no compression-aware scrub, so a compressible
+        // kind is refused here and the allocation falls back to the uncompressed kind.
         if clear_cbc {
             return status::NOT_SUPPORTED;
         }
