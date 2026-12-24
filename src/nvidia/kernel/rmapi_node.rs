@@ -10866,7 +10866,9 @@ fn contiguous_vram_params(
 }
 
 /// Owner of the client-heap chunks lent to a GA10x kernel-side area for context buffers (#2489).
+#[cfg(not(nv_rs_edu_guest))]
 const SPILL_CLIENT: u32 = nv_rs_core::gpu::kchan::kernel_client::KERNEL_SPILL;
+#[cfg(not(nv_rs_edu_guest))]
 static SPILL_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 /// Every chunk lent and not yet returned, as (GPU, handle); under the RM API node's lock. The session that holds
 /// them can end without the node (suspend, a runtime park), so `on_ga10x_dma_quiesced` finds them here.
@@ -10874,6 +10876,7 @@ static SPILL_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 static mut SPILL_LENT: [(u32, u32); 8 * crate::ga10x_mem::SPILL_SLOTS] =
     [(0, 0); 8 * crate::ga10x_mem::SPILL_SLOTS];
 /// The NV_MEMORY_ALLOCATION_PARAMS of [`spill_lend`], under the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
 static mut SPILL_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
     [0; nv_rs_core::rmapi::memory::PARAMS];
 
