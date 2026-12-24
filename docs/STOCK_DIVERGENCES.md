@@ -1427,26 +1427,38 @@ a new entry starts at SD-26.
 
 ## InfoROM
 
-### SD-97: the `RI` InfoROM locator refuses some states that stock may accept
+### SD-97: the `RI` InfoROM locator and the Pascal mount refuse some states that stock may accept, and the mount has no SPI object
 - **Stock:** 580.178.04 `_nv037083rm` finds the InfoROM of GM107 to GV100 through an `RI` record in the VBIOS. A `0xbad`
   read of `NV_PMC_BOOT_1` is only logged. When bits 17:16 of that register are 1, `_nv031028rm` reads a VF register
   (`0x8f020` or `0xf020`) to decide if this path is open. `_nv051772rm` masks the `0xe208` word for the image offset and
   does not check it for a fault. `_nv000059rm` sets up the SPI path for DCB version 0x40 or higher, and reads the
   version from stock's own copy of the VBIOS. What it does with a DCB pointer that is absent or too low is not
-  established.
+  established. `_nv037083rm` answers `NOT_SUPPORTED` (0x56) and mounts nothing when `inforom+0x670` is clear or the Spi
+  object (`+0x200`) gives no device. `_nv037150rm` sets the flag and `_nv051519rm` constructs the device at adapter
+  bring-up; an allocation or a construction can fail there. `_nv051772rm` refuses while a reset-in-progress flag is set
+  (`gpu+0x917`, `+0x918`, `+0x926`). The PROM reads toggle bit 0 of `0xe208`.
 - **nvdriver:** the locator refuses when `NV_PMC_BOOT_1` is a PRI-fault or all-ones word, and when its bits 17:16 are 1
   (the VF register is not read). It refuses a PRI-fault or all-ones `0xe208` word with status 0x40, the status of an
   unaligned offset. The DCB check gives no version when the word with the DCB pointer or the word with the version is a
-  PRI-fault or all-ones word, or when the pointer is below 0x40. Nothing in the driver calls this code yet.
+  PRI-fault or all-ones word, or when the pointer is below 0x40. The Pascal mount applies all these
+  checks. It also refuses a VBIOS image that does not start at PROM offset 0 (an image with an NVGI prefix), before it
+  looks for the `RI` record. It reads the PROM window without an SPI object, so the flag and the device count as present
+  (`Gates { spi_flag: true, spi_device: true }`) and their allocation or construction can't fail. The reset flags have
+  no counterpart, and `0xe208` is only read. After a refusal the three InfoROM controls answer as on a board without an
+  `RI` record.
 - **Why:** these words are the only input for each decision, and the reader takes them from the card and not from a
   checked copy. A fault word can look like an aligned offset or a valid version. Where stock's answer is not known or
-  needs a register that is not modelled, "no InfoROM" is the safe answer.
+  needs a register that is not modelled, "no InfoROM" is the safe answer. Only the zero-based view has evidence (a Tesla
+  P40 dump and the trace of #1454): the offsets are not translated for another base, and stock's answer for such an
+  image is not established. This driver has no SPI object and does no
+  such reset.
 - **Stock's likely reason:** guess: a card that returns fault words this early fails elsewhere in stock's bring-up, so
-  this path does not check again.
-- **Suspect it when:** a caller of the locator finds no InfoROM on a GM107 to GV100 board where stock reports one, most
-  of all when bits 17:16 of `NV_PMC_BOOT_1` are 1.
+  this path does not check again. Also a guess: stock shares one SPI device object with the firmware update path, which
+  also writes.
+- **Suspect it when:** nvdriver reports no InfoROM on a Pascal board where stock reports one, most of all when bits 17:16
+  of `NV_PMC_BOOT_1` are 1 or the VBIOS image has an NVGI prefix; or stock reports none and nvdriver reports one.
 - **Code:** `src/nvidia/src/gpu/inforom_locate.rs` (`boot1_admits_vbios_path`, `admits_mount`, `flash_offset_on_card`),
-  `src/nvidia/src/gpu/rom_dcb.rs` (`inforom_version`).
+  `src/nvidia/src/gpu/rom_dcb.rs` (`inforom_version`), `src/nvidia/kernel/rmapi_inforom.rs` (`mount_ri_block_fs`).
 - **Status:** open.
 
 ### SD-104: the InfoROM flash file system is found by its magic, and a damaged image version reads as absent

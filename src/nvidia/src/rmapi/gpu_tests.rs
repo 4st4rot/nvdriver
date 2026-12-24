@@ -4072,6 +4072,7 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
 fn gv100_ecc_status_follows_the_unit_states() {
     use crate::gpu::gp100_inforom::Gp100InfoRom;
     static EEN: Gp100InfoRom = Gp100InfoRom {
+        found: true,
         een_valid: true,
         ..Gp100InfoRom::EMPTY
     };
@@ -15920,9 +15921,9 @@ fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
 /// `0x2080013f`, `0x20800156` and `0x2080014b` on a Tesla P100 PCIe 16 GB: stock 580.178.04
 /// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
 /// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
-/// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. A P100
-/// without it, the 12 GB board and GP102 answer byte-identically to before. GV100 runs the same
-/// stock handlers: it answers like the P100 with a file system and as before without one.
+/// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. GV100 and the
+/// other Pascal boards run the same stock handlers: they answer like the P100 with a file system
+/// and as before without one.
 #[test]
 fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged() {
     let answers = |sub: &mut Gp100Subdevice| {
@@ -16026,12 +16027,23 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         ]
     );
 
-    // The 12 GB P100 and GP102 answer the same bytes with an InfoROM in their facts.
-    for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1320_00a1, 0x1b06_10de)] {
+    // Every Pascal board answers from a file system that its `RI` record located, and as before
+    // without one. Maxwell keeps its answers even with one in its facts.
+    for (boot0, pci, answers_from_it) in [
+        (0x1300_00a1, 0x15f7_10de, true),
+        (0x1320_00a1, 0x1b06_10de, true),
+        (0x1240_00a1, 0x13c2_10de, false),
+    ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
+        assert_eq!(before.0, status::NOT_SUPPORTED.0, "{pci:#x}");
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         other.facts().gp100_inforom = Some(gp100_test_inforom());
-        assert_eq!(answers(&mut other), before, "{pci:#x}");
+        let expected = if answers_from_it {
+            answers(&mut with(Some(gp100_test_inforom())))
+        } else {
+            before
+        };
+        assert_eq!(answers(&mut other), expected, "{pci:#x}");
     }
 }
 
