@@ -46,8 +46,10 @@ stage_ad102_firmware() (
   if [[ -z "$custom_fw_path" && -r /sys/module/firmware_class/parameters/path ]]; then
     custom_fw_path=$(< /sys/module/firmware_class/parameters/path)
   fi
-  local fw_zst=1 fw_xz=1 kcfg=""
-  if [[ -r "/boot/config-$release" ]]; then
+  local fw_zst=1 fw_xz=1 kcfg="" kconfig=${NV_RS_KERNEL_CONFIG:-}
+  if [[ -n "$kconfig" && -r "$kconfig" ]]; then
+    kcfg=$(< "$kconfig")
+  elif [[ -r "/boot/config-$release" ]]; then
     kcfg=$(< "/boot/config-$release")
   elif [[ "$release" == "$(uname -r)" && -r /proc/config.gz ]] && command -v gzip >/dev/null 2>&1; then
     kcfg=$(gzip -dc /proc/config.gz 2>/dev/null || true)
