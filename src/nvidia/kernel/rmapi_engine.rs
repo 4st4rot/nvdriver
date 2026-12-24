@@ -8795,7 +8795,7 @@ impl LiveEngine {
         self.method_bufs.clear_and_free();
         self.raw_method_bufs.clear_and_free();
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
@@ -17031,7 +17031,7 @@ mod tests {
     #[test]
     fn clamped_pascal_default_root_allocates_down_to_vram_floor() {
         let mock = MockPraminGuard::install();
-        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(128 * 1024 * 1024);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 128 * 1024 * 1024);
         assert_eq!(floor, 112 * 1024 * 1024);
         assert_eq!(cursor, 124 * 1024 * 1024);
 
@@ -20379,7 +20379,7 @@ mod tests {
     #[test]
     fn pascal_flush_tlb_checked_requires_mmu_ctrl_bit15_set() {
         let mock = MockPraminGuard::install();
-        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(0x1_0000_0000);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
         let mut eng = LiveEngine::new();
         eng.active = true;
         eng.gpu_id = 24;
@@ -20696,7 +20696,7 @@ mod tests {
     #[test]
     fn pascal_flush_tlb_checked_rejects_pri_error_ack_word() {
         let mock = MockPraminGuard::install();
-        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(0x1_0000_0000);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
         let mut eng = LiveEngine::new();
         eng.active = true;
         eng.gpu_id = 29;
@@ -25778,7 +25778,7 @@ mod tests {
         assert!(!legacy.active);
         assert!(legacy.pci.is_null());
         assert_eq!(legacy.gpu_id, 0);
-        let (expected_cursor, _, _) = nv_rs_core::mmu::vram::legacy_vram_window(32 * 1024 * 1024);
+        let (expected_cursor, _, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 32 * 1024 * 1024);
         assert_eq!(legacy.vram_cursor, expected_cursor - 0x1000);
         assert!(legacy.runlist_bufs.iter().flatten().all(|&a| a == 0));
 
@@ -26619,7 +26619,7 @@ mod tests {
         assert_eq!(eng.internal_window_used_bytes(), 0);
 
         // Legacy window initializes vram_cursor_init identically and reports 0 used initially.
-        let (leg_cursor, leg_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(16u64 << 30);
+        let (leg_cursor, leg_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 16u64 << 30);
         eng.vram_cursor = leg_cursor;
         eng.vram_cursor_init = leg_cursor;
         eng.vram_floor = leg_floor;

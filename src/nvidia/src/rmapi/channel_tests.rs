@@ -10078,7 +10078,7 @@ fn fb_region_is_the_client_heap_as_in_stock() {
             let (_, floor, last) = if ltcs == 16 {
                 vram::gv100_vram_window(memory)
             } else {
-                vram::legacy_vram_window(memory)
+                vram::legacy_vram_window(crate::gpu::legacy_hal::chip::ChipId::Gp102, memory)
             };
             let last = vram::uvm_pma_layout(uvm, floor, last).0;
             let facts = world.node.gpus.facts_mut(GPU).unwrap();
