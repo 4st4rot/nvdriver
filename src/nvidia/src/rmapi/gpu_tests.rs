@@ -30542,6 +30542,89 @@ fn clk_get_info_v2_populates_result_freq_for_all_domains() {
     assert_eq!(word(&p2, 56 + 0x14), 2_150_000);
 }
 
+/// The video clock as nvidia-smi reads it: the domain and percentage of `0x20809064`, then that
+/// one domain of `0x20809004`. In MHz, or the status of the second control.
+fn shown_video_mhz(sub: &mut Gp100Subdevice) -> Result<u32, u32> {
+    let mut map = std::vec![0u8; 520];
+    map[4] = 1;
+    map[8] = 8;
+    assert_eq!(sub.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut map), 0);
+    let mut info = std::vec![0u8; 1544];
+    info[4] = 1;
+    info[12..16].copy_from_slice(&word(&map, 12).to_le_bytes());
+    match sub.control(CMD_CLK_GET_INFO_V2, &mut info) {
+        0 => Ok(word(&info, 20) / 1000 * word(&map, 20) / 100),
+        failed => Err(failed),
+    }
+}
+
+/// GP102 to GP108 show the SYS clock as the video clock, like stock (SYS2CLK at 50 %) [O].
+#[test]
+fn pascal_video_clock_is_the_live_sys_clock() {
+    const GP104: u32 = 0x1340_00a1;
+    const GP106: u32 = 0x1360_00a1;
+    // (NDIV of the SYS word 0x136e58, MHz under stock) [O]. GTX 1070: the word after stock's own
+    // request for 2733000 kHz. GTX 1060 (2834000 kHz SYS2CLK, shown as 1417 MHz) and Tesla P4: the
+    // clock is recorded, its NDIV is the only one that decodes to it.
+    for (boot0, pci, ndiv, stock_mhz) in [
+        (GP104, 0x1b81_10de, 108, 1366),
+        (GP104, 0x1bb3_10de, 62, 784),
+        (GP104, 0x1bb3_10de, 36, 455),
+        (GP106, 0x1c02_10de, 112, 1417),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let khz = crate::gpu::nafll_clock::decode_nafll_khz(boot0, ndiv << 4).unwrap();
+        sub.facts().live_sys_khz = khz;
+        assert_eq!(shown_video_mhz(&mut sub), Ok(stock_mhz), "{pci:#x}");
+    }
+
+    // No read of the SYS clock yet: no value, and 0 for SYSCLK and NVDCLK in a list.
+    for (boot0, pci) in [
+        (0x1320_00a1, 0x1b06_10de),
+        (GP104, 0x1bb3_10de),
+        (GP106, 0x1c02_10de),
+        (0x1370_00a1, 0x1c8c_10de),
+        (0x1380_00a1, 0x1d01_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(
+            shown_video_mhz(&mut sub),
+            Err(status::NOT_SUPPORTED.0),
+            "{pci:#x}"
+        );
+        // SYSCLK alone.
+        let mut sys = std::vec![0u8; 1544];
+        sys[4] = 1;
+        sys[12..16].copy_from_slice(&0x4u32.to_le_bytes());
+        let refused = sub.control(CMD_CLK_GET_INFO_V2, &mut sys);
+        assert_eq!(refused, status::NOT_SUPPORTED.0, "{pci:#x}");
+        let mut list = std::vec![0u8; 1544];
+        list[4] = 2;
+        list[12..16].copy_from_slice(&0x4u32.to_le_bytes());
+        list[60..64].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut list), 0);
+        assert_eq!((word(&list, 20), word(&list, 68)), (0, 0), "{pci:#x}");
+    }
+
+    // GV100, GP100, GM107 and the Tesla P40 answer as before.
+    for (boot0, pci, unread_mhz, read_mhz) in [
+        (0x1400_00a1, 0x1db5_10de, 1162, 540),
+        (0x1300_00a1, 0x15f8_10de, 1200, 1075),
+        (0x1170_00a2, 0x1380_10de, 1162, 540),
+        (P40_IDS.0, P40_IDS.1, 1200, 1075),
+    ] {
+        let mut sub = if pci == P40_IDS.1 {
+            tesla_subdevice(boot0, pci, &P40_ROM.prom())
+        } else {
+            Gp100Subdevice::with_chip(boot0, pci)
+        };
+        assert_eq!(shown_video_mhz(&mut sub), Ok(unread_mhz), "{pci:#x}");
+        sub.facts().live_sys_khz = 1_075_000;
+        sub.facts().live_nvd_khz = 540_000;
+        assert_eq!(shown_video_mhz(&mut sub), Ok(read_mhz), "{pci:#x}");
+    }
+}
+
 #[test]
 fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
     use crate::gpu::telemetry_validity::State;

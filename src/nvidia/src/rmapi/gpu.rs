@@ -3175,8 +3175,12 @@ impl GpuFacts {
             vbios_boost_caps: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
-            live_sys_khz: 0x0012_4f80,  // 1200 MHz
-            live_nvd_khz: 0x0011_bb10,  // 1162 MHz
+            live_sys_khz: if Self::video_clock_is_sys(boot0, device_id) {
+                0 // unknown until the first read of the board
+            } else {
+                0x0012_4f80 // 1200 MHz
+            },
+            live_nvd_khz: 0x0011_bb10, // 1162 MHz
             live_mclk_khz: default_mclk_khz,
             mclk_state: crate::gpu::telemetry_validity::State::Unread,
             live_mclk_observed: false,
@@ -3460,6 +3464,13 @@ impl GpuFacts {
     pub fn is_tesla_p40(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation, self.pci_device_id >> 16) == (0x130, 2, 0x1b38)
+    }
+
+    /// GP102 to GP108, where `0x20809004` answers the domain of the public video clock (NVDCLK in
+    /// `0x20809064`) with the SYS clock. Stock names SYS2CLK at 50 % for it, which is the same
+    /// clock [O]. No NVD clock is read on these chips. The Tesla P40 answers in stock's domains.
+    fn video_clock_is_sys(boot0: u32, pci_device_id: u32) -> bool {
+        crate::gpu::chip_arch::BootId::decode(boot0, 0).is_gp10x() && pci_device_id >> 16 != 0x1b38
     }
 
     /// Activation: reads the VBIOS tables [`GpuFacts::tesla_clocks`] needs into `slot`, the
@@ -14227,6 +14238,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 1 && get(params, 12) == 0x0000_0010 && mclk_khz.is_none() {
                     return status::NOT_SUPPORTED;
                 }
+                let video_is_sys = GpuFacts::video_clock_is_sys(gpu.boot0, gpu.pci_device_id);
+                // SYSCLK, or the video clock made from it, before the first read of the board.
+                if count == 1
+                    && video_is_sys
+                    && gpu.live_sys_khz == 0
+                    && matches!(get(params, 12), 0x0000_0004 | 0x0010_0000)
+                {
+                    return status::NOT_SUPPORTED;
+                }
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
@@ -14248,6 +14268,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0x0000_0020 => (0x0, 0x0008_b678, 0x15),      // HOSTCLK 571 MHz
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11),      // UTILSCLK 108 MHz
                         0x0008_0000 => (0x8, 0x0008_3d60, 0x07),      // PWRCLK 540 MHz
+                        0x0010_0000 if video_is_sys => (0x0, gpu.live_sys_khz, 0x00), // SD-140
                         0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00), // NVDCLK
                         0x0020_0000 => {
                             let pcie_gen = gpu
