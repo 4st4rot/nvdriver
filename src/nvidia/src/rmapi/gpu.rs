@@ -13739,20 +13739,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through
                 // the method table); GSP-RM GPUs keep their GSP route.
                 let gsp = gpu.uses_gsp_rm();
-                let physical_gv100 = gpu.is_gv100() && !gpu.props.is_virtual;
+                let is_virtual = gpu.props.is_virtual;
                 if !gsp {
                     if let Some(entries) = self.gpus.pbl_entries(entry.gpu_id) {
                         return fb_get_offlined_pages(entries, params);
                     }
                 }
                 clear(params);
-                // Stock returns why there is no list. Only the GV100 reader was checked against
-                // stock, so other GPUs keep the zero reply with `OK`. Before the first activation
-                // the status is `PblEntries::NOT_READ` (stock divergence SD-104).
-                if physical_gv100 {
-                    return self.gpus.pbl_status(entry.gpu_id);
+                // Stock returns why there is no list, on every chip. Before the first activation, and
+                // on a board whose list nvdriver does not read, the status is `PblEntries::NOT_READ`
+                // (stock divergence SD-104).
+                if gsp || is_virtual {
+                    return status::OK;
                 }
-                status::OK
+                self.gpus.pbl_status(entry.gpu_id)
             }
             CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);

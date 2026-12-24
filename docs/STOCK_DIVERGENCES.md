@@ -1698,6 +1698,9 @@ a new entry starts at SD-26.
   0x56). With a known version it answers 0x56, and stock 0x25, for a size word from 1,537 to 32,768 when the flash
   holds that much, and for one from 1,426 to 1,536 when the last block reaches past byte 1,536. Above 32,768 both
   answer 0x56. A list with pages in a flat `ROM` directory is used first; stock reads none.
+  Every other GPU without GSP-RM answers `0x20801322` as GV100 does, except that a virtual GPU without a list answers
+  OK with 0 pages. For a Maxwell board an activation does not read the list from this file system (SD-128 names the
+  boards where it does), so it answers 0x56, also where stock finds a list.
 - **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are. The
   retired pages are read when the page allocator needs them, into a buffer larger than any known list (1,292 bytes).
   The rules for two copies and for overlapping blocks were written with the scan, not taken from stock. No flash image
@@ -1711,7 +1714,8 @@ a new entry starts at SD-26.
   another image's data, or shows N/A for the image version or a version for an object where stock reports an error, or
   the retired pages of a GV100 stay unknown until the next activation after one failed read, or with
   `runtime_engines=0`, or the retired pages differ from stock's on a flash where two current `PBL` blocks overlap
-  (likewise image version and board data with two current `IMG` or `OBD` blocks).
+  (likewise image version and board data with two current `IMG` or `OBD` blocks), or the retired pages of a Maxwell or
+  Pascal board are N/A where stock shows a number.
 - **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `pick_chunks_in_range`, `collect_versions`,
   `pick_chunk_covering`, `read_pbl_into`),
   `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),

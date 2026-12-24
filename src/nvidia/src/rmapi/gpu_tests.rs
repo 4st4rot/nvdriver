@@ -9005,53 +9005,67 @@ fn fb_get_offlined_pages_answers_the_p40_pbl_capture() {
     assert_eq!(&reply[0x804..0x808], &[0u8; 4]);
 }
 
-/// A GV100 without a list answers why, as stock does, and only a list that was read and is empty
-/// gives `OK` with no pages. Each activation replaces the answer of the one before it.
+/// A GPU without GSP-RM and without a list answers why, as stock does, and only a list that was read
+/// and is empty gives `OK` with no pages. Each activation replaces the answer of the one before it.
+/// Stock 580.178.04, executed offline on GM107, GP102 and GV100: 0x56 without an InfoROM and for each
+/// failed version lookup, `OK` and 0 pages for an empty list, `OK` and 1 for a list with one page.
 #[test]
-fn fb_get_offlined_pages_on_gv100_tells_an_empty_list_from_none() {
+fn fb_get_offlined_pages_tells_an_empty_list_from_none() {
     use crate::gpu::vbios_devinit::PblEntries;
 
-    let reply_after = |statuses: &[u32]| {
-        let (st, reply) = subdevice_control_after(
-            0x1400_00a1,
-            0x1db5,
-            |node, gpu_id| {
-                for &status in statuses {
-                    let mut entries = PblEntries::new();
-                    entries.status = nv_rs_abi::NvStatus(status);
-                    node.gpus.set_pbl_entries(gpu_id, &entries);
-                }
-            },
-            0x2080_1322,
-            std::vec![0xcc; 0x808],
-        );
-        assert!(reply.iter().all(|&b| b == 0));
-        st
-    };
-    assert_eq!(reply_after(&[]), 0x56);
-    for status in [0, 0x25, 0x56] {
-        assert_eq!(reply_after(&[status]), status);
-        assert_eq!(reply_after(&[0, status]), status);
-        assert_eq!(reply_after(&[0x25, status]), status);
+    // GM107, GM204, GP100, GP102, GP107 and GV100.
+    for (boot0, device_id) in [
+        (0x1170_00a2, 0x1380),
+        (0x1240_00a1, 0x13c0),
+        (0x1300_00a1, 0x15f7),
+        (0x1320_00a1, 0x1b38),
+        (0x1370_00a1, 0x1c8c),
+        (0x1400_00a1, 0x1db5),
+    ] {
+        // Each activation leaves a status and a page count; the reply is the status and the count.
+        let reply_after = |activations: &[(u32, usize)]| {
+            let (st, reply) = subdevice_control_after(
+                boot0,
+                device_id,
+                |node, gpu_id| {
+                    for &(status, count) in activations {
+                        let mut entries = PblEntries::new();
+                        entries.status = nv_rs_abi::NvStatus(status);
+                        entries.count = count;
+                        node.gpus.set_pbl_entries(gpu_id, &entries);
+                    }
+                },
+                0x2080_1322,
+                std::vec![0xcc; 0x808],
+            );
+            let count = word(&reply, 0x800);
+            assert!(reply.iter().map(|&b| u32::from(b)).sum::<u32>() == count);
+            (st, count)
+        };
+        assert_eq!(reply_after(&[]), (0x56, 0), "{boot0:#x}");
+        assert_eq!(reply_after(&[(0, 1)]), (0, 1), "{boot0:#x}");
+        for status in [0, 0x25, 0x56] {
+            for before in [&[][..], &[(0, 0)], &[(0x25, 0)], &[(0, 1)]] {
+                let activations = [before, &[(status, 0)]].concat();
+                assert_eq!(
+                    reply_after(&activations),
+                    (status, 0),
+                    "{boot0:#x} {activations:x?}"
+                );
+            }
+        }
     }
 }
 
-/// Without PBL entries every other GPU, and a virtual GV100, keeps the zero reply, and a GSP-RM
-/// GPU keeps its route even if the local store holds entries.
+/// A virtual GPU without PBL entries keeps the zero reply, and a GSP-RM GPU keeps its route even if
+/// the local store holds entries.
 #[test]
-fn fb_get_offlined_pages_keeps_the_zero_reply_without_a_pbl_or_on_gsp() {
+fn fb_get_offlined_pages_keeps_the_zero_reply_on_virtual_and_gsp_gpus() {
     use crate::gpu::vbios_devinit::PblEntries;
 
-    // GP100, GP102, GM107 and a virtual GV100.
-    for (boot0, device_id, is_virtual) in [
-        (0x1300_00a1, 0x15f7, false),
-        (0x1320_00a1, 0x1b38, false),
-        (0x1170_00a2, 0x1380, false),
-        (0x1400_00a1, 0x1db5, true),
-    ] {
+    for (boot0, device_id) in [(0x1320_00a1, 0x1b38), (0x1400_00a1, 0x1db5)] {
         let params = std::vec![0xcc; 0x808];
-        let (st, reply) =
-            subdevice_control_on_gpu(boot0, device_id, is_virtual, 0x2080_1322, params);
+        let (st, reply) = subdevice_control_on_gpu(boot0, device_id, true, 0x2080_1322, params);
         assert_eq!(st, status::OK.0, "{boot0:#x}");
         assert!(reply.iter().all(|&b| b == 0));
     }
