@@ -1208,9 +1208,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         if cmd == 0x2080_0124 && params.len() == 16 {
             // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST: { u32 engineType; u32 numClasses; NvP64 classList; }
+            // The whole list, as stock: a list with a part that is not mapped is refused.
             let count = word(params, 4);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 200 && list_ptr != 0).then(|| Nested {
+            let refused = crate::rmapi::abi::embedded_words_refused(count, list_ptr);
+            return (count != 0 && !refused).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 4 * count as usize,

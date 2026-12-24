@@ -1190,6 +1190,19 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-103`).
 - **Status:** open.
 
+### SD-117: GP102, GP106, GP107 and GP108 list the GV100 classes for the ECC counters
+- **Stock:** lists `0xa0e0` and `0xa0e1` on these chips, and `0xc0e1` on GP102 too (`_nv030504rm`, `_nv030505rm`,
+  `_nv030506rm`). `0xc3e0` and `0xc3e1` are only in the tables of later chips.
+- **nvdriver:** lists `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leaves out `0xc0e1`. All other
+  classes in the list are those of stock. GP104 has the stock list, also for these classes.
+- **Why:** NVML picks its ECC code from the class list and takes the first of `0xc3e0`/`0xc3e1`, `0xc0e0`/`0xc0e1` and
+  `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair.
+- **Stock's likely reason:** not applicable: its allocator has the classes that it lists.
+- **Suspect it when:** a client that knows only the Pascal ECC classes finds none on these chips, or ECC counters on
+  GP104 are missing where another GP10x shows them.
+- **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`listed_ecc_class`).
+- **Status:** open, until the allocator has the Pascal classes.
+
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset

@@ -1764,6 +1764,101 @@ fn gp104_class_and_engine_controls_match_stock_attach() {
 }
 
 #[test]
+fn gp10x_class_lists_match_stock_attach() {
+    use super::{channel::NoEngine, ctrl_ext3::CMD_GPU_0124};
+    const LIST: u64 = 0x2000;
+    let fixture = include_str!("../../../../tests/oracles/gp10x-class-lists.txt");
+    let mut lines = 0;
+    for line in fixture.lines().filter(|line| !line.starts_with('#')) {
+        lines += 1;
+        let words: Vec<u32> = line
+            .split_whitespace()
+            .map(|word| number(word) as u32)
+            .collect();
+        let [boot, device_id, cmd, selector] = words[..4] else {
+            panic!("{line}");
+        };
+        // The ECC counter classes are not the stock ones: see `class_db::listed_ecc_class`.
+        let expected: Vec<u32> = words[4..]
+            .iter()
+            .filter_map(|&class| match class {
+                0xa0e0 => Some(0xc3e0),
+                0xa0e1 => Some(0xc3e1),
+                0xc0e1 => None,
+                other => Some(other),
+            })
+            .collect();
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = device_id as u16;
+        let pci = device_id << 16 | 0x10de;
+        gpu.facts = Some(GpuFacts::new(boot, pci, 0x10de, boot as u8));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        // The state of the stock lists: after attach, before the engine sweep.
+        node.gpus.facts_mut(0xb300).unwrap().swept = false;
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (handle, mut params, mut nested) = match cmd {
+            CMD_CLASS_LIST => (device, std::vec![0xa5; 804], Vec::new()),
+            CMD_GPU_0124 => {
+                let mut params = std::vec![0; 16];
+                params[..4].copy_from_slice(&selector.to_le_bytes());
+                params[4..8].copy_from_slice(&8u32.to_le_bytes());
+                params[8..].copy_from_slice(&LIST.to_le_bytes());
+                (subdevice, params, std::vec![0xa5; 32])
+            }
+            _ => panic!("unknown control {cmd:#x}"),
+        };
+        let status = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [client, handle],
+            cmd,
+            &mut params,
+            &mut nested,
+        );
+        assert_eq!(status, 0, "{boot:#x} {cmd:#x} {selector:#x}");
+        let (count, list) = if cmd == CMD_CLASS_LIST {
+            assert_eq!(selector as usize, words[4..].len());
+            (word(&params, 0), &params[4..])
+        } else {
+            (word(&params, 4), &nested[..])
+        };
+        let list: Vec<u32> = (0..count as usize)
+            .map(|index| word(list, 4 * index))
+            .collect();
+        assert_eq!(list, expected, "{boot:#x} {cmd:#x} {selector:#x}");
+        if cmd == CMD_CLASS_LIST {
+            // NVML allocates the first pair it finds of 0xc3e0/1, 0xc0e0/1 and 0xa0e0/1.
+            let ecc: Vec<u32> = list
+                .iter()
+                .copied()
+                .filter(|class| {
+                    matches!(class, 0xc3e0 | 0xc3e1 | 0xc0e0 | 0xc0e1 | 0xa0e0 | 0xa0e1)
+                })
+                .collect();
+            assert_eq!(ecc.len(), 2, "{boot:#x}");
+            for class in ecc {
+                let status = alloc(&mut node, &who, subdevice, class, &[]).0;
+                assert_eq!(status, 0, "{boot:#x} {class:#x}");
+            }
+        }
+    }
+    assert_eq!(lines, 4 * 21);
+}
+
+#[test]
 fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
@@ -3119,8 +3214,8 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
     const LIST: u64 = 0x2000;
 
     type Lists = &'static [(u32, &'static [u32])];
-    // The NVDEC and NVENC classes of GP102 and types 0x22, 0x26 and 0x27 of GM107 are left out:
-    // there `class_db` itself (0x800292 too) does not hold the stock classes.
+    // Types 0x22, 0x26 and 0x27 of GM107 are left out: there `class_db` itself (0x800292 too)
+    // does not hold the stock classes.
     let gm107: Lists = &[
         (0x1, &[0x902d, 0xa140, 0xb097, 0xb0c0]),
         (0x2, &[]),
@@ -3143,6 +3238,9 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
         (0xb, &[0xc0b5, 0xc1b5]),
         (0xc, &[0xc0b5, 0xc1b5]),
         (0xd, &[]),
+        (0x13, &[0xc2b0]),
+        (0x1b, &[0xc2b7]),
+        (0x1c, &[0xc2b7]),
         (0x1d, &[]),
         (0x22, &[0x9072, 0x9074, 0xc076, 0x40, 0x7d, 0x5080]),
         (0x26, &[0xb6b9, 0x95a1]),
@@ -3221,6 +3319,18 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
             (status, word(&params, 4), list)
         };
 
+        // The parameter copy refuses a count without a list, a list without a count and a list above
+        // 1 MiB. Stock on a Tesla P40 answers the first two like this (#2565).
+        let refused = [(64, 0), (0, LIST), (0x4_0001, LIST)].map(|(capacity, pointer)| {
+            let (status, count, list) = query(1, capacity, pointer);
+            (status, count, list.len())
+        });
+        assert_eq!(
+            refused,
+            [(0x1f, 64, 0), (0x1f, 0, 0), (0x1f, 0x4_0001, 0)],
+            "{boot:#x}"
+        );
+
         let mut present = Vec::new();
         for &(engine, classes) in stock {
             let at = std::format!("{boot:#x} engine type {engine:#x}");
@@ -3230,15 +3340,21 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
                 .iter()
                 .all(|&word| word == 0xa5a5_a5a5));
             list.truncate(count as usize);
-            assert_eq!(query(engine, 64, 0), (0, count, Vec::new()), "{at}");
-            assert_eq!(query(engine, count, LIST), (0, count, list.clone()), "{at}");
+            assert_eq!(query(engine, 0, 0), (0, count, Vec::new()), "{at}");
+            if count != 0 {
+                assert_eq!(query(engine, count, LIST), (0, count, list.clone()), "{at}");
+            }
+            // The longest list that the parameter copy takes.
+            let (status, words, longest) = query(engine, 0x4_0000, LIST);
+            assert_eq!((status, words, longest.len()), (0, count, 0x4_0000), "{at}");
+            assert_eq!(longest[..count as usize], list, "{at}");
             if count > 1 {
                 // 0x3a: the count word stays, the list holds what fits.
                 let short = query(engine, 1, LIST);
                 assert_eq!(short, (0x3a, 1, std::vec![list[0]]), "{at}");
             }
-            // `class_db` also gives graphics the Volta class 0xc365 on these chips.
-            list.retain(|&class| class != 0xc365);
+            // `class_db` also gives graphics the Volta class 0xc365 on GM107.
+            list.retain(|&class| boot != 0x1170_00a2 || class != 0xc365);
             assert_eq!(list, classes, "{at}");
             if count != 0 && engine < 0x27 {
                 present.push(engine);
@@ -3246,7 +3362,9 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
         }
         // Reserved type numbers and numbers past the last one.
         for engine in [0, 0x1e, 0x21, 0x24, 0x25, 0x54, u32::MAX] {
-            assert_eq!(query(engine, 8, 0), (0x1f, 8, Vec::new()), "{engine:#x}");
+            assert_eq!(query(engine, 0, 0), (0x1f, 0, Vec::new()), "{engine:#x}");
+            let untouched = std::vec![0xa5a5_a5a5; 8];
+            assert_eq!(query(engine, 8, LIST), (0x1f, 8, untouched), "{engine:#x}");
         }
         // The engine list of the same GPU names the same engines.
         let mut engines = [0u8; kernel_ce::ENGINES_BYTES];

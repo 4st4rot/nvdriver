@@ -14885,6 +14885,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
             ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
+                let (capacity, list) = (get(params, 4), quad(params, 8));
+                if crate::rmapi::abi::embedded_words_refused(capacity, list) {
+                    return status::INVALID_ARGUMENT;
+                }
                 let Some(descriptor) = kernel_ce::engine_descriptor(get(params, 0)) else {
                     return status::INVALID_ARGUMENT;
                 };
@@ -14892,12 +14896,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let Some(stage) = gpu.engine_stage() else {
                     return status::NOT_SUPPORTED;
                 };
-                let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
+                let list = (list != 0).then_some(&mut *self.nested);
                 match class_db::engine_class_list_for_arch(
                     gpu.arch(),
                     stage,
                     descriptor,
-                    get(params, 4),
+                    capacity,
                     list,
                 ) {
                     Ok(count) => {

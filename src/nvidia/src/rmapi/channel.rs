@@ -3860,7 +3860,7 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GM107 and GP104 advertise these classes, but have no supported video constructor.
+        // GM107 and GP10x advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
             CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
