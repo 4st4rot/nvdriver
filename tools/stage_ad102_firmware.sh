@@ -47,7 +47,11 @@ stage_ad102_firmware() (
     custom_fw_path=$(< /sys/module/firmware_class/parameters/path)
   fi
   local fw_zst=1 fw_xz=1 kcfg="" kconfig=${NV_RS_KERNEL_CONFIG:-}
-  if [[ -n "$kconfig" && -r "$kconfig" ]]; then
+  if [[ -n "$kconfig" ]]; then
+    if [[ ! -f "$kconfig" || ! -r "$kconfig" ]]; then
+      echo "ERROR: NV_RS_KERNEL_CONFIG is not a readable file: $kconfig" >&2
+      return 1
+    fi
     kcfg=$(< "$kconfig")
   elif [[ -r "/boot/config-$release" ]]; then
     kcfg=$(< "/boot/config-$release")

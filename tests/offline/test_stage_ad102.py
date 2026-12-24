@@ -100,6 +100,12 @@ class StageAdaTests(unittest.TestCase):
                 for part in self.parts:
                     self.assertFalse((self.dest / (part + "-580.bin")).exists())
 
+    def test_unreadable_kernel_config_override_fails(self):
+        self.obj.unlink()
+        result = self.stage(NV_RS_KERNEL_CONFIG=str(self.root / "missing.config"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NV_RS_KERNEL_CONFIG is not a readable file", result.stderr)
+
     def test_alternate_packaged_firmware_needs_no_object(self):
         self.obj.unlink()
         for part in self.parts:
