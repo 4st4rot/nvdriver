@@ -1621,6 +1621,20 @@ a new entry starts at SD-26.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
 
+### SD-137: the boost query `0x2080a084` reports auto boost when no VBIOS data was read
+- **Stock:** `_nv058403rm` returns what the start of the GPU took from the VBIOS (`_nv000268rm`, `_nv000208rm`, and a
+  board list on GM107 and GP102). A client's own setting can change byte 2, and the registry key
+  `RMForceLockedClocksMode` bytes 1 and 2.
+- **nvdriver:** Maxwell, Pascal and GV100 return the same VBIOS data, read at activation. Before that, or when the read
+  gave no such data, the answer is `0x01000001`: auto boost supported and on. The client's setting (`0x2080a085`) is
+  refused, and the registry key is not read.
+- **Why:** `0x01000001` was the answer for every board before.
+- **Stock's likely reason:** not applicable: stock does not start a GPU without its VBIOS.
+- **Suspect it when:** `nvidia-smi -q` shows Auto Boost or Applications Clocks on a board where stock shows N/A.
+- **Code:** `read_prom_boost_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs`, `read_vbios_facts` in
+  `src/nvidia/kernel/rmapi_node.rs`, `CMD_PERF_GET_CAPS` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
+
 ## System memory release
 
 ### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta

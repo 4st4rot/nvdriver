@@ -17295,6 +17295,128 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     );
 }
 
+/// `0x2080a084`: bytes 0 and 3 are the auto boost flag of the board's VBIOS, or 1 for a board that
+/// stock lists. Stock 580.178.04 answers 0 on a Tesla M10 and `0x01000001` on a Quadro K1200 [O]. The
+/// project, SKU, build and flag byte of each row are those of a VBIOS image, except where noted.
+#[test]
+fn boost_caps_come_from_the_vbios() {
+    use crate::rmapi::nvml_ctrl::read_prom_boost_caps;
+    // BIT `'i'` version 2 data at 0x200: build number at 7, project at 0x34, SKU at 0x38.
+    let image = |build: u32, board: &[u8; 8], flags: u8| {
+        let mut rom = std::vec![0u8; 0x1000];
+        rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+        rom[0x108..0x10b].copy_from_slice(&[12, 6, 1]);
+        rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x46, 0, 0x00, 0x02]);
+        rom[0x207..0x20b].copy_from_slice(&build.to_le_bytes());
+        rom[0x234..0x23c].copy_from_slice(board);
+        rom[0x245] = flags;
+        rom
+    };
+    let read = |chip: u32, rom: &[u8], unreadable: Option<u64>| {
+        read_prom_boost_caps([chip & 0x1f0, chip & 0xf], |addr| {
+            let off = (addr - 0x30_0000) as usize;
+            let word = rom.get(off..off + 4)?;
+            (unreadable != Some(addr)).then(|| u32::from_le_bytes(word.try_into().unwrap()))
+        })
+    };
+    const AUTO: u32 = 0x0100_0001;
+    for (name, chip, build, board, flags, expected) in [
+        ("GTX 750 Ti", 0x117, 0x010f_3015, b"20100050", 0x00, 0),
+        ("Quadro K2200", 0x117, 0x011c_05f3, b"20100500", 0x00, AUTO),
+        (
+            "project 2012, no image",
+            0x117,
+            0x011c_05f3,
+            b"20120504",
+            0x00,
+            AUTO,
+        ),
+        (
+            "project G200, no image",
+            0x117,
+            0x011c_05f3,
+            b"G2000500",
+            0x00,
+            AUTO,
+        ),
+        ("GTX 1080 Ti", 0x132, 0x0149_5fdb, b"G6110050", 0x02, 0),
+        ("Tesla P40", 0x132, 0x0144_c7c2, b"G6100200", 0x12, AUTO),
+        (
+            "TITAN X (Pascal)",
+            0x132,
+            0x013f_5fb1,
+            b"G6110000",
+            0x02,
+            AUTO,
+        ),
+        (
+            "the same, too new",
+            0x132,
+            0x0144_1bef,
+            b"G6110000",
+            0x02,
+            0,
+        ),
+        (
+            "the same on GP104",
+            0x134,
+            0x013f_5fb1,
+            b"G6110000",
+            0x02,
+            0,
+        ),
+        (
+            "K2200's board on GM204",
+            0x124,
+            0x011c_05f3,
+            b"20100500",
+            0x00,
+            0,
+        ),
+        ("bit 5, no image", 0x136, 0, b"G4100010", 0x20, 0x0001_0100),
+    ] {
+        let rom = image(build, board, flags);
+        assert_eq!(read(chip, &rom, None), Some(expected), "{name}");
+        // A failed read of the BIT header, the flag byte or the build number gives no answer.
+        for addr in [0x30_0100, 0x30_0244, 0x30_0208] {
+            assert_eq!(read(chip, &rom, Some(addr)), None, "{name} {addr:#x}");
+        }
+    }
+    // A second 'i' token with its own data. The replies are those of stock `_nv037435rm`, `_nv000268rm`
+    // and `_nv000208rm`, run offline on a GTX 750 Ti image with this token added [E]: the last token of
+    // version 0 to 2 counts, and one without byte 0x45 clears the flags.
+    for (first, version, size, flags, expected) in [
+        (0x10, 2, 0x46, 0x00, 0),
+        (0x00, 2, 0x46, 0x10, AUTO),
+        (0x10, 2, 0x45, 0x10, 0),
+        (0x10, 1, 0x46, 0x10, 0),
+        (0x10, 0, 0x46, 0x10, 0),
+        (0x10, 3, 0x46, 0x00, AUTO),
+        (0x00, 3, 0x46, 0x10, 0),
+    ] {
+        let mut rom = image(0x010f_3015, b"20100050", first);
+        rom[0x10a] = 2;
+        rom[0x112..0x118].copy_from_slice(&[b'i', version, size, 0, 0x00, 0x03]);
+        rom.copy_within(0x200..0x245, 0x300);
+        rom[0x345] = flags;
+        let name = (first, version, size, flags);
+        assert_eq!(read(0x117, &rom, None), Some(expected), "{name:x?}");
+    }
+    let mut rom = image(0x0144_c7c2, b"G6100200", 0x12);
+    rom[0x110..0x112].fill(0);
+    assert_eq!(read(0x132, &rom, None), None, "no data");
+    assert_eq!(read(0x132, &[0xff; 0x1000], None), None, "no VBIOS");
+
+    let mut gtx = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c03_10de);
+    // Before an activation, or without VBIOS data, the answer is that of a board with the flag.
+    for (caps, expected) in [(None, AUTO), (Some(0), 0), (Some(AUTO), AUTO)] {
+        gtx.facts().vbios_boost_caps = caps;
+        let mut params = std::vec![0xcc; 4];
+        assert_eq!(gtx.control(CMD_PERF_GET_CAPS, &mut params), status::OK.0);
+        assert_eq!(word(&params, 0), expected);
+    }
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.

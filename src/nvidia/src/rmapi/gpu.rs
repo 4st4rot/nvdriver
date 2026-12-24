@@ -2795,6 +2795,9 @@ pub struct GpuFacts {
     /// Tesla P100 PCIe 16 GB (10de:15f8) only: the chip SKU from the VBIOS (BIT `'i'` data +
     /// 0x30, `nvml_ctrl::read_prom_chip_sku`), NUL-terminated; all zero while unknown.
     pub vbios_chip_sku: [u8; 4],
+    /// Maxwell to GV100: the answer of `0x2080a084` (`nvml_ctrl::read_prom_boost_caps`). `None`
+    /// elsewhere or when not read (stock divergence SD-137).
+    pub vbios_boost_caps: Option<u32>,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -3166,6 +3169,7 @@ impl GpuFacts {
             vbios_thermal_policy: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
+            vbios_boost_caps: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
@@ -14381,12 +14385,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            // 0x2080a084 `_nv058403rm` [A][O]: perf P-state / boost capabilities (4 bytes).
+            // 0x2080a084 `_nv058403rm` [A][O]: boost capabilities (4 bytes). Without VBIOS data the
+            // answer is that of a board with auto boost (stock divergence SD-137).
             CMD_PERF_GET_CAPS => {
                 if params.len() < 4 {
                     return NvStatus(0x3a);
                 }
-                put(params, 0, 0x0100_0001);
+                put(params, 0, gpu.vbios_boost_caps.unwrap_or(0x0100_0001));
                 status::OK
             }
             // 0x2080a009 `_nv058386rm` [A][O]: current P-state index (4 bytes; 0 = P0).
