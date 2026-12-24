@@ -6028,16 +6028,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
-        // GP100 sizes arrive from the caller already admitted (physical probe
-        // present, at least 256 MiB) and clamped; they are passed through
-        // unchanged - the synthetic 16 GiB fallback must never re-promote an
-        // admitted GP100 size. Other legacy chips keep the historical
-        // fallback for sizes below 256 MiB.
-        let raw_vram = nv_rs_core::mmu::vram::legacy_raw_vram(profile.id, vram_bytes);
-        let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
-            raw_vram,
-            crate::adapter_start::effective_vram_limit_mb(pci),
-        );
+        // The caller measured this size and clamped it to `vram_limit_mb`.
+        let total_vram = vram_bytes;
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
             pci,

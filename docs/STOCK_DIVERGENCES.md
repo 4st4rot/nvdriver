@@ -189,6 +189,20 @@ a new entry starts at SD-26.
 - **Code**: `kernel-open/nvidia/rmapi_node.c` (`nv_rs_dev_has_amdv1_8k_iommu`, `nv_rs_rmapi_dma_try_pad_amdv1_sgt`, `nv_rs_rmapi_dma_sg_lead_bytes`, `struct nv_rs_dma_sg_walk`, `nv_rs_rmapi_dma_load_segments`).
 - **Status**: Open.
 
+### SD-130: a Maxwell or Pascal card that nothing initialized is refused, not initialized
+- **Stock:** the first open runs the VBIOS start program (devinit) when the system firmware did not, and then reads the
+  memory size. When the start fails, the open fails with `-EIO` (`rm_init_adapter failed` in `nv.c`).
+- **nvdriver:** runs devinit by default only on the GTX 1070, Tesla P4 and Quadro P400, and with
+  `pascal_cold_post_unverified=1` on other GP104 (not GTX 1080), GP106, GP107 and GP108 cards. On any other card
+  without a measured size the open fails with `-EIO`, a log line and note `4c470020`. It does not choose a size.
+  The start after system sleep, or after D3cold with `rtd3_enable=1`, follows the same rule.
+- **Why:** devinit is not proven on the other cards, and a chosen size (16 GiB before) offers memory that does not exist.
+- **Stock's likely reason:** guess: a second card is often not initialized by the system firmware, and must work too.
+- **Suspect it when:** the kernel log says "its memory size cannot be measured", and `nvidia-smi` does not list the card.
+- **Code:** `legacy_runtime_capacity` in `src/nvidia/src/mmu/vram.rs`, `boot_maxwell_pascal_pre_gsp_inner` in
+  `src/nvidia/kernel/adapter_start.rs`.
+- **Status:** open.
+
 ### SD-31 — GV100 automatic internal VRAM reserve rounds to 2 MiB (`212 MiB + FB / 512`) instead of stock's exact per-heap split
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv043851rm`, `_nv043815rm`, `_nv043944rm`, `_nv043943rm`) [D] and Tesla V100-SXM2-32GB CUDA parity captures (`total_mem = 34,072,559,616` B, reserving `273.875 MiB` below 32 GiB) [O]. Stock computes the usable heap by subtracting dynamic instance/BAR/display reserves plus RM-internal fixed terms (`1 MiB`, `2 MiB`, `0x70000`, `120 MiB`) and a 4 KiB page-table array sized at `FB / 512` (`64 MiB` on 32 GiB, `32 MiB` on 16 GiB), plus optional `RMIncreaseRsvdMemorySizeMB`.
