@@ -650,6 +650,37 @@ a new entry starts at SD-26.
   comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
+### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
+- **Stock:** at a VA space's end and at GPU removal, `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`,
+  open-gpu-kernel-modules 615.71.09) migrates every device page of the GPU back to system memory and retries until
+  each one has moved (`uvm_hmm_pmm_gpu_evict_pfn`: `migrate_device_range`, the copy, a zeroed page if the copy
+  fails). Its GPU mappings are always torn down first, so every page moves in the end.
+- **nvidia_rs:** the same eviction runs at the VA space's end (`nv_rs_uvm_hmm_evict`) and at GA10x end, at removal and
+  before a suspend's teardown, while the GPU can still copy (`nv_rs_uvm_hmm_gpu_evict`), with a zeroed page when the
+  copy fails. Two differences remain. A device page whose address some block still has a PTE, a held page or a stale
+  page at (a GPU PTE clear or TLB invalidate that was not confirmed) is skipped, and the others are retried up to
+  `NV_RS_UVM_HMM_EVICT_TRIES` times rather than without end. A page left at the VA space's end stays in video memory,
+  unlinked, until a CPU access migrates it back or its GPU goes. A page left when its GPU goes stays device-private on a
+  retired range (`nv_rs_hmm_devmem_dead`), and its next CPU access gets a zeroed page without a copy. The video memory
+  roots under such pages stay reserved in the RM allocator while the GPU's stop is not confirmed (its DMA quarantined
+  after `ga10x::end`), so no later allocation is placed where the GPU may still write; once it is confirmed they go
+  back with the next release of empty roots. Every device page pins the module while it exists
+  (`rmmod` reports it in use), so a page an eviction left or such a copy still reads never reaches unloaded code; a CPU
+  access to a page such a copy still reads fails with SIGBUS until the stop is confirmed, rather than faulting again.
+- **Why:** moving such a page makes the kernel invalidate its CPU mapping, and that invalidation waits until the GPU's
+  TLB invalidate is confirmed or its DMA is confirmed stopped (`nv_rs_uvm_hmm_invalidate`). The eviction holds
+  `nv_rs_uvm_lock`, and at GPU removal the RM API node lock, which that confirmation (`nv_rs_uvm_hmm_gpu_quiesced`)
+  needs. Stock has no such page: it unmaps under its own locks and never keeps a translation it could not retire.
+- **Stock's likely reason:** the data of a device page exists only in that GPU's memory.
+- **Suspect it when:** after a GPU fault or a TLB invalidate failure with HMM migration on (`uvm_hmm_migration=1`), a
+  process reads zeros where its data was, or the log has "device pages could not go back to system memory" or "goes
+  with ... device pages not moved back".
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_evict`, `nv_rs_uvm_hmm_gpu_evict`,
+  `nv_rs_uvm_hmm_page_busy`, `NV_RS_UVM_HMM_EVICT_TRIES`, comment `stock divergence SD-114`);
+  `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_devmem_migrate_to_ram`); `src/nvidia/kernel/rmapi_node.rs`
+  (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
