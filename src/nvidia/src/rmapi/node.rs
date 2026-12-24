@@ -1200,7 +1200,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // NV2080_CTRL_CMD_GPU_GET_ENGINES: { u32 engineCount; u32 pad; NvP64 engineList; }
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 256 && list_ptr != 0).then(|| Nested {
+            // The whole list, as stock: a list with a part that is not mapped is refused.
+            let refused = crate::rmapi::abi::embedded_words_refused(count, list_ptr);
+            return (count != 0 && !refused).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 4 * count as usize,
