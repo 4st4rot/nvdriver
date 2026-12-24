@@ -5075,7 +5075,7 @@ unsafe fn finish_runtime_activation(
                 nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
             f.uuid = uuid;
             refresh_live_pdi_from_fuses(f, &try_rd);
-            refresh_live_fb_geometry(f, &rd);
+            refresh_live_fb_geometry(f, &try_rd);
             f.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(f.arch()[0], try_rd);
             let (vbios, power_limits) = read_vbios_facts(pci, f, rd, try_rd, true, None, None);
             bios = vbios;
@@ -5935,7 +5935,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
             refresh_live_pdi_from_fuses(facts, &try_rd);
-            refresh_live_fb_geometry(facts, &rd);
+            refresh_live_fb_geometry(facts, &try_rd);
             facts.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(facts.arch()[0], try_rd);
             facts.thermal_event_regs = if profile.id.is_pascal() {
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd)
@@ -8905,19 +8905,67 @@ fn refresh_live_pdi_from_fuses(
 }
 
 /// Refreshes pre-GSP framebuffer, L2 cache, and DRAM bus geometry from BAR0 after Devinit/POST.
+/// A failed read keeps the geometry known before, as in the attach: a fuse word of 0 is valid, so a
+/// failed read must not count as one.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
+fn refresh_live_fb_geometry(facts: &mut GpuFacts, try_rd: &impl Fn(u64) -> Option<u32>) {
     let mut words = [0u32; nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.len()];
     for (dst, &reg) in words
         .iter_mut()
         .zip(nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.iter())
     {
-        *dst = rd(u64::from(reg));
+        let Some(word) = try_rd(u64::from(reg)) else {
+            return;
+        };
+        *dst = word;
     }
     if let Some(geo) = nv_rs_core::rmapi::gpu::FbGeometry::from_registers(facts.boot0, &words) {
         facts.fb_geo = Some(geo);
         facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+    }
+}
+
+/// Boards with parts fused off, with the words of `fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa`
+/// and `fb_geometry_decodes_gv100_v100_and_cmp100_210`: a failed read of any register leaves the
+/// geometry as it was, and does not give the board the parts that its fuses take away.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn fb_geometry_is_not_taken_from_a_failed_read() {
+    use nv_rs_core::rmapi::gpu::FbGeometry;
+    #[rustfmt::skip]
+    let boards = [
+        // GTX 1080 Ti: one half FBPA, 352 bits.
+        (0x1320_00a1, 0x1b06_10de, 352, 6,
+            [6, 6, 0, 0, 1 << 5, 11, 4 << 28, 4 << 16 | 64, 4 << 16 | 64, 8, 0xbadf_0000]),
+        // CMP 100-210: two FBPs and four FBPAs off, 3072 bits.
+        (0x1400_00a1, 0x1db5_10de, 3072, 6,
+            [8, 16, 3, 0xf, 0, 12, 4 << 28, 0xbadf_3000, 4 << 16 | 96, 7, 0xbadf_0000]),
+    ];
+    for (boot0, pci, bus_width, fbps, words) in boards {
+        let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
+        let word = |off: u64| {
+            let at = FbGeometry::REGISTERS.iter().position(|&reg| u64::from(reg) == off);
+            words[at.unwrap()]
+        };
+        let known = |facts: &GpuFacts| (facts.fb_geo, facts.props.l2_cache.total_l2_bytes);
+        let nothing = known(&facts);
+        assert!(nothing.0.is_none());
+        let refresh_without = |facts: &mut GpuFacts, failed: u32| {
+            refresh_live_fb_geometry(facts, &|off| (off != u64::from(failed)).then(|| word(off)));
+        };
+        for failed in FbGeometry::REGISTERS {
+            refresh_without(&mut facts, failed);
+            assert_eq!(known(&facts), nothing, "{failed:#x}");
+        }
+        refresh_without(&mut facts, 0);
+        let all = known(&facts);
+        let geo = all.0.unwrap();
+        assert_eq!((geo.bus_width, geo.fbp_count), (bus_width, fbps));
+        for failed in FbGeometry::REGISTERS {
+            refresh_without(&mut facts, failed);
+            assert_eq!(known(&facts), all, "{failed:#x}");
+        }
     }
 }
 
