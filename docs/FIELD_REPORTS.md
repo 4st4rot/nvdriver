@@ -412,6 +412,7 @@ Suite passes **`37/37`** with current CUDA 12 libraries; all digests equal a pai
 580.178.04 run on the same card (`total_mem` and `pageable_memory_access` differ). With Ubuntu's CUDA `12.0.1` libraries a second context failed every
 time after two `RM_MAP_MEMORY` `0x1f` maps outside the static 256 MiB BAR1 window (#1577).
 One later run on `master` `27e8a7b7` did not reproduce it, and `total_mem` was then 256 KiB below stock's.
+A 2026-12-29 bare-metal addendum observes `P8` in 49/49 samples over 12 minutes of KDE Plasma Wayland desktop idle on stock `620.85.02` (SM 375–540 MHz, 19.85–20.90 W); it is not an nvdriver run.
 
 ## RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guest on a laptop host, Ubuntu 24.04 kernel 6.8 (`580.196.07` GSP-RM) — [full report](FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
 
