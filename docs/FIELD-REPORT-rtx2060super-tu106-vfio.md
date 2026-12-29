@@ -4,7 +4,9 @@ Status: **observed on physical silicon, 2026-12-18 and 2026-12-22.** The results
 
 **Addendum 2026-12-29.** A bare-metal Gentoo desktop run on stock `620.85.02` adds the card's first idle/P8 time series (`[T]`); see [the idle addendum](#2026-12-29-addendum-stock-6208502-desktop-idle-on-tu106-t).
 
-The host ran from a Ubuntu live USB stick: nothing was installed on the machine's own disks. Every hardware run went through `tools/vm/run_vfio_guest.py`, so a driver fault could only take down the disposable guest.
+The host ran from a Ubuntu live USB stick for the earlier sessions (2026-12-18, 2026-12-22): nothing was installed on the machine's own disks. Every hardware run went through `tools/vm/run_vfio_guest.py`, so a driver fault could only take down the disposable guest.
+
+The 2026-12-29 addendum is a bare-metal Gentoo desktop run on stock `620.85.02` (GSP `620.85.02`, persistence mode off), KDE Plasma Wayland on this card; `kwin_wayland` was the only remaining GPU client. This addendum is separate from the earlier VFIO guest sessions and is not an nvdriver run.
 
 **Corrected 2026-12-22.** The first version of this report said that stock was never run on this card, and listed run 4 as a second passing nvdriver run. Run 4 was the stock 580.178.04 driver. nvdriver therefore has two passing runs (3 and 5), not three, and there is a paired stock baseline, now in [its own section](#paired-stock-58017804-baseline-o).
 
